@@ -24,8 +24,10 @@ function jointAngle(p: Float32Array, a: number, b: number, c: number, aspect: nu
 
 export const fallbackContext: ContextEngine = {
   bodyMode(pose) {
-    if (pose.length < 99 || [11, 12, 13, 14, 15, 16].some(i => pose[i * 3 + 2] < .5)) return 0
-    return [23, 24, 25, 26, 27, 28].every(i => pose[i * 3 + 2] >= .5) ? 2 : 1
+    if (pose.length < 99) return 0
+    for (let i = 11; i <= 16; i++) if (pose[i * 3 + 2] < .5) return 0
+    for (let i = 23; i <= 28; i++) if (!(pose[i * 3 + 2] >= .5)) return 1
+    return 2
   },
   formFrame(p, previous, output, dt, aspect) {
     if (output.length < 8 || previous.length < 99 || aspect <= 0) return 0
@@ -50,7 +52,9 @@ export const fallbackContext: ContextEngine = {
     const upper = 100 - tuck * 20 - Math.abs(shoulderAngle - 45) * .25 - Math.max(0, 150 - wristSpeed) * .04
     const kneeAngle = mode === 2 ? jointAngle(p, hip, knee, ankle, aspect) : -1
     const lift = mode === 2 ? Math.abs(p[shoulder * 3] - p[hip * 3]) * aspect / width : 0
-    output.set([Math.max(0, Math.min(100, mode === 2 ? upper - Math.abs(kneeAngle - 130) * .12 - lift * 10 : upper)), elbowAngle, shoulderAngle, wristSpeed, kneeAngle, lift, tuck, left ? 0 : 1])
+    output[0] = Math.max(0, Math.min(100, mode === 2 ? upper - Math.abs(kneeAngle - 130) * .12 - lift * 10 : upper))
+    output[1] = elbowAngle; output[2] = shoulderAngle; output[3] = wristSpeed
+    output[4] = kneeAngle; output[5] = lift; output[6] = tuck; output[7] = left ? 0 : 1
     return mode
   },
   trackRim(state, candidate, dt) {
@@ -65,7 +69,7 @@ export const fallbackContext: ContextEngine = {
     const shift = Math.abs(candidate[0] - state[3]) + Math.abs(candidate[1] - state[4])
     if (state[1] === 0 || shift > tolerance || Math.abs(candidate[2] - state[5]) > tolerance) {
       state[0] = 0; state[1] = 1
-      state.set(candidate.subarray(0, 4), 3)
+      for (let i = 0; i < 4; i++) state[3 + i] = candidate[i]
       return false
     }
     state[1]++

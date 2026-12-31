@@ -5,6 +5,257 @@ import { demoPose } from '../src/engine/demo.ts'
 import { advancePhase, smoothPose, solve } from '../src/engine/jsFallback.ts'
 import { PoseTracker } from '../src/engine/poseTracker.ts'
 import { fallbackContext } from '../src/engine/context.ts'
+import { BallTrail, drawSkeleton, FrameGate, VisualBall } from '../src/engine/rendering.ts'
+import { createBloodEngine } from '../src/engine/wasm.ts'
+import { PoseDetector } from '../src/engine/poseDetector.ts'
+import { BasketballDetector } from '../src/engine/detector.ts'
+import { VisionFrame } from '../src/engine/visionFrame.ts'
+
+test('skeleton segments share one path while respecting framing and visibility', () => {
+  const calls = []
+  const ctx = {
+    beginPath() { calls.push(['begin']) },
+    moveTo(x, y) { calls.push(['move', x, y]) },
+    lineTo(x, y) { calls.push(['line', x, y]) },
+    stroke() { calls.push(['stroke']) },
+  }
+  const pose = new Float32Array(132)
+  for (const i of [11, 12, 13, 15, 23, 25, 27, 31]) {
+    pose[i * 4] = i; pose[i * 4 + 1] = i * 2; pose[i * 4 + 3] = 1
+  }
+  drawSkeleton(ctx, pose, 1, 10, 20, 2, 3)
+  assert.deepEqual(calls, [
+    ['begin'],
+    ['move', 32, 86], ['line', 34, 92],
+    ['move', 32, 86], ['line', 36, 98],
+    ['move', 36, 98], ['line', 40, 110],
+    ['stroke'],
+  ])
+  calls.length = 0
+  drawSkeleton(ctx, pose, 2, 10, 20, 2, 3)
+  assert.equal(calls.filter(call => call[0] === 'begin').length, 1)
+  assert.equal(calls.filter(call => call[0] === 'stroke').length, 1)
+  assert.equal(calls.filter(call => call[0] === 'line').length, 7)
+  assert.deepEqual(calls.slice(-3), [['move', 64, 182], ['line', 72, 206], ['stroke']])
+  calls.length = 0
+  pose.fill(0)
+  drawSkeleton(ctx, pose, 2, 10, 20, 2, 3)
+  assert.deepEqual(calls, [['begin'], ['stroke']])
+})
+
+test('render gate targets 60 fps across refresh rates and recovers after a pause', () => {
+  for (const refresh of [30, 60, 120, 144]) {
+    const gate = new FrameGate(1000 / 60)
+    let frames = 0
+    for (let i = 0; i < refresh * 10; i++) if (gate.ready(i * 1000 / refresh)) frames++
+    assert.ok(Math.abs(frames - Math.min(refresh, 60) * 10) <= 1, `${refresh} Hz: ${frames}`)
+    assert.equal(gate.ready(20000), true)
+    assert.equal(gate.ready(20001), false)
+  }
+})
+
+test('visual ball smooths between observations and resets on loss or reacquisition', () => {
+  const ball = new VisualBall()
+  ball.observe({ x: .2, y: .3 }, 0)
+  assert.ok(Math.abs(ball.update(0, 1 / 60, smoothPose).x - .2) < .00001)
+  ball.observe({ x: .8, y: .6 }, 33)
+  const first = ball.update(33, 1 / 60, smoothPose).x
+  const next = ball.update(50, 1 / 60, smoothPose)
+  assert.ok(first > .2 && first < .8)
+  assert.ok(next.x > first && next.x < .8)
+  assert.equal(next, ball.update(66, 1 / 60, smoothPose))
+  assert.equal(ball.update(2034, 1 / 60, smoothPose), null)
+  ball.observe({ x: .4, y: .5 }, 2100)
+  assert.ok(Math.abs(ball.update(2100, 1 / 60, smoothPose).x - .4) < .00001)
+  ball.observe(null, 2133)
+  assert.equal(ball.update(2133, 1 / 60, smoothPose), null)
+})
+
+test('ball trail reuses bounded storage, expires points and preserves order', () => {
+  const trail = new BallTrail()
+  for (let i = 0; i < 111; i++) trail.add(i, i + 1, i * 10)
+  assert.equal(trail.length, 110)
+  assert.equal(trail.get(0).x, 1)
+  assert.equal(trail.get(109).x, 110)
+  const reused = trail.get(0)
+  trail.expire(1811)
+  assert.equal(trail.get(0).x, 2)
+  trail.add(111, 112, 1811)
+  assert.equal(trail.get(109), reused)
+  trail.clear()
+  assert.equal(trail.length, 0)
+})
+
+test('Blood bridge reuses all views and rebinds them on memory growth', async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const exports = instance.exports
+  let growDuringSmooth = false
+  const engine = createBloodEngine({
+    ...exports,
+    smooth_pose(...args) {
+      exports.smooth_pose(...args)
+      if (growDuringSmooth) { growDuringSmooth = false; exports.memory.grow(1) }
+    },
+  })
+  const raw = new Float32Array(132).fill(.5), output = new Float32Array(132)
+  const previous = new Float32Array(132), velocity = new Float32Array(132)
+  const expected = new Float32Array(132), expectedPrevious = new Float32Array(132), expectedVelocity = new Float32Array(132)
+  const state = new Float32Array(3), pose = new Float32Array(99), posePrevious = new Float32Array(99)
+  const form = new Float32Array(8), rim = new Float32Array(7), candidate = new Float32Array([.5, .4, .1, .03, .9])
+  const ballState = new Float32Array(6), ball = new Float32Array([.5, .3, .9]), activity = new Float32Array(21)
+  const OriginalFloat32Array = globalThis.Float32Array
+  let allocations = 0
+  globalThis.Float32Array = new Proxy(OriginalFloat32Array, {
+    construct(target, args) { allocations++; return Reflect.construct(target, args) },
+  })
+  try {
+    const step = () => {
+      smoothPose(raw, expected, expectedPrevious, expectedVelocity, 1 / 60)
+      engine.smooth(raw, output, previous, velocity, 1 / 60)
+      assert.ok(Math.abs(output[0] - expected[0]) < .00001)
+      engine.advance(state, 90, .016, 145, true)
+      assert.equal(engine.context.bodyMode(pose), 0)
+      assert.equal(engine.context.formFrame(pose, posePrevious, form, .033, 1), 0)
+      engine.context.trackRim(rim, candidate, .1)
+      engine.context.trackBall(ballState, rim, ball, .1)
+      engine.context.trackActivity(activity, pose, ball, false, .1, 1)
+    }
+    step(); step()
+    assert.equal(allocations, 0)
+    exports.memory.grow(1)
+    step()
+    assert.equal(allocations, 13)
+    assert.equal(state[0], 1)
+    assert.equal(rim[0], 1)
+    assert.ok(Math.abs(rim[3] - candidate[0]) < .00001)
+    step()
+    assert.equal(allocations, 13)
+    growDuringSmooth = true
+    step()
+    assert.equal(allocations, 26)
+    step()
+    assert.equal(allocations, 26)
+  } finally {
+    globalThis.Float32Array = OriginalFloat32Array
+  }
+})
+
+test('pose smoothing advances on render frames between vision observations', () => {
+  const raw = new Float32Array(132), filtered = new Float32Array(132)
+  const previous = new Float32Array(132), velocity = new Float32Array(132)
+  const tracker = new PoseTracker()
+  tracker.update([{ x: .2, y: .5, z: 0 }], raw, filtered, 0)
+  previous.set(raw)
+  tracker.update([{ x: .8, y: .5, z: 0 }], raw, filtered, 33)
+  smoothPose(raw, filtered, previous, velocity, 1 / 60)
+  const first = filtered[0]
+  smoothPose(raw, filtered, previous, velocity, 1 / 60)
+  assert.ok(first > .2 && filtered[0] > first && filtered[0] < .8)
+  tracker.update(undefined, raw, filtered, 334)
+  assert.equal(raw[3], 0)
+})
+
+test('vision frames preserve aspect ratio, avoid upscaling and reuse their canvas', t => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const calls = []
+  const canvas = { width: 300, height: 150, getContext: () => ({ drawImage: (...args) => calls.push(args) }) }
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => canvas } })
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument)
+    else delete globalThis.document
+  })
+  const source = new VisionFrame()
+  for (const [videoWidth, videoHeight, width, height] of [
+    [1920, 1080, 384, 216], [1080, 1920, 384, 683], [320, 240, 320, 240],
+  ]) {
+    const video = { videoWidth, videoHeight }
+    assert.equal(source.capture(video), canvas)
+    assert.deepEqual([canvas.width, canvas.height], [width, height])
+    assert.deepEqual(calls.at(-1), [video, 0, 0, width, height])
+  }
+  assert.throws(() => source.capture({ videoWidth: 0, videoHeight: 0 }), /dimensions/)
+})
+
+test('vision workers receive downscaled frames, throttle submissions and never queue inference', async t => {
+  const workers = []
+  class MockWorker {
+    messages = []
+    constructor() { workers.push(this) }
+    postMessage(message) {
+      this.messages.push(message)
+      if (message.type === 'init') queueMicrotask(() => this.onmessage({ data: { type: 'ready' } }))
+    }
+    terminate() { this.terminated = true }
+    result(data) { this.onmessage({ data }) }
+  }
+  const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+  const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const sizes = []
+  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: MockWorker })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage() {} }) }) } })
+  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async canvas => {
+    sizes.push([canvas.width, canvas.height])
+    return { close() {} }
+  } })
+  t.after(() => {
+    if (originalWorker) Object.defineProperty(globalThis, 'Worker', originalWorker)
+    else delete globalThis.Worker
+    if (originalBitmap) Object.defineProperty(globalThis, 'createImageBitmap', originalBitmap)
+    else delete globalThis.createImageBitmap
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument)
+    else delete globalThis.document
+  })
+  const video = { videoWidth: 1920, videoHeight: 1080 }
+  const pose = new PoseDetector()
+  await pose.initialize()
+  const frames = []
+  const onError = error => { throw error }
+  pose.submit(video, 0, (landmarks, timestamp) => frames.push(timestamp), onError)
+  pose.submit(video, 34, () => {}, onError)
+  await Promise.resolve()
+  assert.equal(workers[0].messages.filter(message => message.type === 'frame').length, 1)
+  workers[0].result({ type: 'result', timestamp: 0, landmarks: [] })
+  pose.submit(video, 16, () => {}, onError)
+  pose.submit(video, 33.3, (landmarks, timestamp) => frames.push(timestamp), onError)
+  await Promise.resolve()
+  assert.equal(workers[0].messages.filter(message => message.type === 'frame').length, 2)
+  workers[0].result({ type: 'result', timestamp: 33.3, landmarks: [] })
+  assert.deepEqual(frames, [0, 33.3])
+  pose.close()
+
+  const fallbackPose = new PoseDetector()
+  let fallbackSize
+  fallbackPose.detector = {
+    detectForVideo(frame) { fallbackSize = [frame.width, frame.height]; return { landmarks: [[]] } },
+    close() {},
+  }
+  fallbackPose.submit(video, 0, () => {}, onError)
+  assert.deepEqual(fallbackSize, [384, 216])
+  fallbackPose.close()
+
+  const failedPose = new PoseDetector()
+  await failedPose.initialize()
+  workers[1].result({ type: 'error', message: 'worker stopped' })
+  let failure
+  failedPose.submit(video, 0, () => {}, error => { failure = error })
+  assert.equal(failure.message, 'worker stopped')
+  failedPose.close()
+
+  const basketball = new BasketballDetector(() => {}, onError, () => {})
+  await Promise.resolve()
+  basketball.submit(video, 0)
+  basketball.submit(video, 34)
+  await Promise.resolve()
+  assert.equal(workers[2].messages.filter(message => message.type === 'frame').length, 1)
+  workers[2].result({ type: 'result', frame: { timestamp: 0, ball: null, rim: null } })
+  basketball.submit(video, 16)
+  basketball.submit(video, 33.3)
+  await Promise.resolve()
+  assert.equal(workers[2].messages.filter(message => message.type === 'frame').length, 2)
+  assert.deepEqual(sizes, [[384, 216], [384, 216], [384, 216], [384, 216]])
+  basketball.close()
+})
 
 async function bloodContext() {
   const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
