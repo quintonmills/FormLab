@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, ArrowLeftRight, Clapperboard, Copy, Crosshair, Dumbbell, Info, Mic, MicOff, Share2, Sparkles, Square, Upload, X } from 'lucide-react'
 import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
+import { drawCameraRecording } from './engine/composite'
 import { demoPose } from './engine/demo'
 import { advancePhase, JOINTS, PHASES, solve, STRIDE } from './engine/jsFallback'
 import type { Metrics, Mode, Phase, PhaseAdvance, Smoother } from './engine/jsFallback'
@@ -146,6 +147,7 @@ function App() {
   const [challengeDismissed, setChallengeDismissed] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const recordingCanvasRef = useRef<CanvasRenderingContext2D | null>(null)
   const sheetRef = useRef<HTMLElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -192,6 +194,7 @@ function App() {
   }, [summary])
 
   const stopMedia = useCallback(() => {
+    recordingCanvasRef.current = null
     streamRef.current?.getTracks().forEach(track => track.stop()); streamRef.current = null
     const video = videoRef.current
     if (video) { video.pause(); video.srcObject = null; video.removeAttribute('src'); video.load() }
@@ -272,6 +275,19 @@ function App() {
         if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access requires HTTPS or localhost.')
         const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: direction }, audio: false })
         if (request !== requestRef.current) { stream.getTracks().forEach(t => t.stop()); return }
+        stream.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+          if (request !== requestRef.current) return
+          const currentRequest = ++requestRef.current
+          const recording = recordingRef.current; recordingRef.current = null
+          const finishing = recording?.stop()
+          stopMedia(); setRunning(false); setRecordingActive(false); setFps(null); setLoading(Boolean(finishing))
+          setStatus('Camera stopped unexpectedly.')
+          if (finishing) void finishing.then(() => {
+            if (requestRef.current === currentRequest) setStatus('Camera stopped unexpectedly. The recording was saved.')
+          }).catch(error => {
+            if (requestRef.current === currentRequest) setStatus(`Camera stopped and recording could not be saved: ${error instanceof Error ? error.message : 'unknown error'}`)
+          }).finally(() => { if (requestRef.current === currentRequest) setLoading(false) })
+        }, { once: true }))
         streamRef.current = stream; video.srcObject = stream
       } else {
         if (!file) throw new Error('Choose a video to analyze.')
@@ -280,7 +296,20 @@ function App() {
       await video.play()
       if (request !== requestRef.current) return
       if (nextSource === 'camera' && streamRef.current) {
-        const recording = await beginRecording(streamRef.current, 'camera', blueprint.name, onRecordingFailure)
+        const overlay = canvasRef.current
+        if (!overlay) throw new Error('Pose overlay unavailable.')
+        const rect = overlay.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2)
+        overlay.width = Math.round(rect.width * dpr); overlay.height = Math.round(rect.height * dpr)
+        const output = document.createElement('canvas')
+        output.width = overlay.width; output.height = overlay.height
+        const ctx = output.getContext('2d')
+        if (!ctx || typeof output.captureStream !== 'function') throw new Error('Recording with the pose overlay is not supported by this browser.')
+        drawCameraRecording(ctx, video, overlay)
+        const captureStream = output.captureStream(30)
+        recordingCanvasRef.current = ctx
+        let recording: RecordingCapture
+        try { recording = await beginRecording(captureStream, 'camera', blueprint.name, onRecordingFailure) }
+        catch (error) { captureStream.getTracks().forEach(track => track.stop()); throw error }
         if (request !== requestRef.current) { await recording.stop(); return }
         recordingRef.current = recording; setRecordingActive(true)
       }
@@ -333,6 +362,18 @@ function App() {
     let previousPhase: Phase = 'Set'
     const raw = rawRef.current, filtered = filteredRef.current, previous = previousRef.current, velocity = velocityRef.current
     const jsOut = new Float32Array(JOINTS * STRIDE), jsPrevious = new Float32Array(JOINTS * STRIDE), jsVelocity = new Float32Array(JOINTS * STRIDE)
+    const failFrame = (label: string, error: unknown) => {
+      console.error(label, error)
+      const request = ++requestRef.current
+      const recording = recordingRef.current; recordingRef.current = null
+      const finishing = recording?.stop()
+      stopMedia(); setRunning(false); setRecordingActive(false); setLoading(true); setFps(null)
+      void (async () => {
+        try { if (finishing) await finishing; if (request === requestRef.current) setStatus(`${label} Start the session again.`) }
+        catch (reason) { if (request === requestRef.current) setStatus(`${label} Recording could not be saved: ${reason instanceof Error ? reason.message : 'unknown error'}`) }
+        finally { if (request === requestRef.current) setLoading(false) }
+      })()
+    }
     const tick = (now: number) => {
       const video = videoRef.current
       let haveFrame = false, visible = JOINTS
@@ -341,16 +382,7 @@ function App() {
         lastVideo = video.currentTime
         try { visible = trackerRef.current.update(detectorRef.current.detectForVideo(video, now).landmarks[0], raw, filtered, now); haveFrame = true }
         catch (error) {
-          console.error('Pose detection failed:', error)
-          const request = ++requestRef.current
-          const recording = recordingRef.current; recordingRef.current = null
-          const finishing = recording?.stop()
-          stopMedia(); setRunning(false); setRecordingActive(false); setLoading(true); setFps(null)
-          void (async () => {
-            try { if (finishing) await finishing; if (request === requestRef.current) setStatus('Tracking failed. Start the session again.') }
-            catch (reason) { if (request === requestRef.current) setStatus(`Tracking failed and recording could not be saved: ${reason instanceof Error ? reason.message : 'unknown error'}`) }
-            finally { if (request === requestRef.current) setLoading(false) }
-          })()
+          failFrame('Tracking failed.', error)
           return
         }
       }
@@ -408,6 +440,10 @@ function App() {
           const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr)
           if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
           const ctx = canvas.getContext('2d'); if (ctx) draw(ctx, filtered, w, h, source === 'demo', blueprint.mode, aspect)
+          if (source === 'camera' && video && recordingCanvasRef.current) {
+            try { drawCameraRecording(recordingCanvasRef.current, video, canvas) }
+            catch (error) { failFrame('Overlay recording failed.', error); return }
+          }
         }
         if (!rateStart) rateStart = now
         frames++
@@ -465,7 +501,7 @@ function App() {
         <p>{engine} · {fps === null ? 'waiting for frames' : `${fps} processed frames/sec`}</p>
         <p>Smoothing: {timing.blood.toFixed(3)} ms active · {timing.js.toFixed(3)} ms JS. Times include buffer copies; pose inference is separate.</p>
         <p>Scores are rough 2D estimates. The dotted path is an arm-direction guide, not ball flight. Tracking speed varies by device.</p>
-        <p>Camera videos are saved on this device without audio or the pose overlay.</p>
+        <p>Camera videos are saved on this device with the visible pose overlay and without audio.</p>
         <button className="info-action" onClick={() => setVoice(!voice)}>{voice ? <Mic size={16}/> : <MicOff size={16}/>} Voice cues <span>{voice ? 'ON' : 'OFF'}</span></button>
       </div>}
       {challenge && !challengeDismissed && !running && <button className="challenge" onClick={() => setChallengeDismissed(true)}>A friend scored {challenge}% · your turn <X size={13}/></button>}

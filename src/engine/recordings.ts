@@ -7,6 +7,7 @@ export interface RecordingEntry {
   durationMs: number
   bytes: number
   complete: boolean
+  overlay?: boolean
 }
 
 interface Chunk {
@@ -107,7 +108,7 @@ export async function beginRecording(
   const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
   const entry: RecordingEntry = {
     id: crypto.randomUUID(), createdAt: Date.now(), blueprint, source,
-    mimeType: recorder.mimeType || mimeType || '', durationMs: 0, bytes: 0, complete: false,
+    mimeType: recorder.mimeType || mimeType || '', durationMs: 0, bytes: 0, complete: false, overlay: true,
   }
   await putEntry(entry)
   let index = 0, failure: Error | undefined, stopping = false
@@ -144,7 +145,7 @@ export async function beginRecording(
           fail(error)
           reject(error)
         } finally {
-          if (source === 'demo') stream.getTracks().forEach(track => track.stop())
+          stream.getTracks().forEach(track => track.stop())
         }
       })()
     }
@@ -153,7 +154,7 @@ export async function beginRecording(
   try { recorder.start(1000) }
   catch (error) {
     await deleteRecording(entry.id)
-    if (source === 'demo') stream.getTracks().forEach(track => track.stop())
+    stream.getTracks().forEach(track => track.stop())
     throw error
   }
   return {

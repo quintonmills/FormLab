@@ -90,7 +90,7 @@ export function RecordingHistory({ onClose }: { onClose: () => void }) {
       {selected && <div className="recording-detail">
         {busy && !videoUrl && <p className="history-note" role="status">Opening video…</p>}
         {videoUrl && <video className="recording-video" controls playsInline src={videoUrl} onError={() => setError('This browser could not play the saved video. Try downloading it.')}/>}
-        <p className="history-note">{selected.source === 'camera' ? 'Camera video is saved without audio or the pose overlay.' : 'Demo video is saved without audio.'}{!selected.complete && ' This recording was not finalized and may not play.'}</p>
+        <p className="history-note">{selected.source === 'camera' && !selected.overlay ? 'This older camera video was saved without audio or the pose overlay.' : 'Video is saved without audio, with the pose overlay when tracking is visible.'}{!selected.complete && ' This recording was not finalized and may not play.'}</p>
         {videoUrl && <a className="recording-download" href={videoUrl} download={`formlab-${selected.createdAt}.${selected.mimeType.includes('mp4') ? 'mp4' : 'webm'}`}><Download size={16}/> Save video</a>}
         {!confirmDelete ? <button className="recording-delete" onClick={() => setConfirmDelete(true)}><Trash2 size={16}/> Delete recording</button>
           : <div className="delete-confirm"><span>Delete this video? This can’t be undone.{!selected.complete && ' It may still be recording in another tab.'}</span><div><button onClick={() => setConfirmDelete(false)}>Cancel</button><button disabled={busy} onClick={() => void remove()}>Delete</button></div></div>}
