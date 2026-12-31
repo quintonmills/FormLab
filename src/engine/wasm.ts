@@ -1,12 +1,22 @@
 import { JOINTS, STRIDE, smoothPose } from './jsFallback'
 import type { PhaseAdvance, Smoother } from './jsFallback'
+import type { BodyMode, ContextEngine } from './context'
 
 type BloodExports = WebAssembly.Exports & {
   memory: WebAssembly.Memory
   blood_alloc: (size: number, align: number) => number
   smooth_pose: (raw: number, rawLen: number, out: number, outLen: number, previous: number, previousLen: number, velocity: number, velocityLen: number, dt: number) => void
   advance_phase: (state: number, stateLen: number, value: number, dt: number, threshold: number, valid: number) => number
+  body_mode: (pose: number, len: number) => number
+  form_frame: (pose: number, len: number, previous: number, previousLen: number, output: number, outputLen: number, dt: number, aspect: number) => number
+  track_rim: (state: number, stateLen: number, candidate: number, candidateLen: number, dt: number) => number
+  track_ball: (state: number, stateLen: number, rim: number, rimLen: number, ball: number, ballLen: number, dt: number) => number
   __wasm_call_ctors?: () => void
+}
+
+function bodyMode(value: number): BodyMode {
+  if (value === 0 || value === 1 || value === 2) return value
+  throw new Error(`Unexpected Blood body mode: ${value}`)
 }
 
 export async function createSmoother() {
@@ -18,9 +28,15 @@ export async function createSmoother() {
   e.__wasm_call_ctors?.()
   const pointers = Array.from({ length: 4 }, () => e.blood_alloc(size * 4, 16) >>> 0)
   const statePointer = e.blood_alloc(3 * 4, 16) >>> 0
-  if (pointers.some(pointer => !pointer) || !statePointer) throw new Error('Blood memory allocation failed')
+  const contextSizes = [99, 99, 8, 7, 5, 6, 3]
+  const contextPointers = contextSizes.map(length => e.blood_alloc(length * 4, 16) >>> 0)
+  if (pointers.some(pointer => !pointer) || !statePointer || contextPointers.some(pointer => !pointer)) throw new Error('Blood memory allocation failed')
   let views = pointers.map(pointer => new Float32Array(e.memory.buffer, pointer, size))
   let stateView = new Float32Array(e.memory.buffer, statePointer, 3)
+  let contextViews = contextPointers.map((pointer, index) => new Float32Array(e.memory.buffer, pointer, contextSizes[index]))
+  const ensureContext = () => {
+    if (contextViews[0].buffer !== e.memory.buffer) contextViews = contextPointers.map((pointer, index) => new Float32Array(e.memory.buffer, pointer, contextSizes[index]))
+  }
   const smooth: Smoother = (input, output, previous, velocity, dt) => {
     if (views[0].buffer !== e.memory.buffer) views = pointers.map(pointer => new Float32Array(e.memory.buffer, pointer, size))
     views[0].set(input); views[1].set(output); views[2].set(previous); views[3].set(velocity)
@@ -34,7 +50,29 @@ export async function createSmoother() {
     state.set(stateView)
     return completed
   }
-  return { smooth, advance }
+  const context: ContextEngine = {
+    bodyMode(pose) {
+      ensureContext(); contextViews[0].set(pose)
+      return bodyMode(e.body_mode(contextPointers[0], contextSizes[0]))
+    },
+    formFrame(pose, previous, output, dt, aspect) {
+      ensureContext(); contextViews[0].set(pose); contextViews[1].set(previous)
+      const mode = bodyMode(e.form_frame(contextPointers[0], 99, contextPointers[1], 99, contextPointers[2], 8, dt, aspect))
+      if (mode) output.set(contextViews[2])
+      return mode
+    },
+    trackRim(state, candidate, dt) {
+      ensureContext(); contextViews[3].set(state); contextViews[4].set(candidate)
+      const locked = e.track_rim(contextPointers[3], 7, contextPointers[4], 5, dt) !== 0
+      state.set(contextViews[3]); return locked
+    },
+    trackBall(state, rim, ball, dt) {
+      ensureContext(); contextViews[5].set(state); contextViews[3].set(rim); contextViews[6].set(ball)
+      const result = e.track_ball(contextPointers[5], 6, contextPointers[3], 7, contextPointers[6], 3, dt)
+      state.set(contextViews[5]); return result
+    },
+  }
+  return { smooth, advance, context }
 }
 
 export { smoothPose }

@@ -43,6 +43,149 @@ pub fn advance_phase(mut state: [f32], value: f32, dt: f32, threshold: f32, vali
     0
 }
 
+fn magnitude(value: f32) -> f32 {
+    if value < 0.0 { -value } else { value }
+}
+
+fn angle_degrees(y: f32, x: f32) -> f32 {
+    let ay = magnitude(y)
+    let ax = magnitude(x)
+    if ax + ay < 0.000001 { return 0.0 }
+    let ratio = if ax > ay { ay / ax } else { ax / ay }
+    let part = ratio * (45.0f32 + (1.0f32 - ratio) * (14.163f32 + 3.8f32 * ratio))
+    let angle = if ax > ay { part } else { 90.0f32 - part }
+    if x < 0.0 { 180.0f32 - angle } else { angle }
+}
+
+fn joint_angle(pose: [f32], a: u64, b: u64, c: u64, aspect: f32) -> f32 {
+    let ax = (pose[a * 3] - pose[b * 3]) * aspect
+    let ay = pose[a * 3 + 1] - pose[b * 3 + 1]
+    let cx = (pose[c * 3] - pose[b * 3]) * aspect
+    let cy = pose[c * 3 + 1] - pose[b * 3 + 1]
+    angle_degrees(ax * cy - ay * cx, ax * cx + ay * cy)
+}
+
+@export("body_mode")
+pub fn body_mode(pose: [f32]) -> i32 {
+    if pose.len() < 99 { return 0 }
+    if pose[11 * 3 + 2] < 0.5 || pose[12 * 3 + 2] < 0.5 ||
+       pose[13 * 3 + 2] < 0.5 || pose[14 * 3 + 2] < 0.5 ||
+       pose[15 * 3 + 2] < 0.5 || pose[16 * 3 + 2] < 0.5 { return 0 }
+    if pose[23 * 3 + 2] >= 0.5 && pose[24 * 3 + 2] >= 0.5 &&
+       pose[25 * 3 + 2] >= 0.5 && pose[26 * 3 + 2] >= 0.5 &&
+       pose[27 * 3 + 2] >= 0.5 && pose[28 * 3 + 2] >= 0.5 { return 2 }
+    1
+}
+
+@export("form_frame")
+pub fn form_frame(pose: [f32], previous: [f32], mut output: [f32], dt: f32, aspect: f32) -> i32 {
+    if output.len() < 8 || previous.len() < 99 || aspect <= 0.0 { return 0 }
+    let mode = body_mode(pose)
+    if mode == 0 { return 0 }
+    let left = pose[15 * 3 + 1] < pose[16 * 3 + 1]
+    let shoulder = if left { 11u64 } else { 12u64 }
+    let elbow = if left { 13u64 } else { 14u64 }
+    let wrist = if left { 15u64 } else { 16u64 }
+    let hand = if left { 19u64 } else { 20u64 }
+    let hip = if left { 23u64 } else { 24u64 }
+    let knee = if left { 25u64 } else { 26u64 }
+    let ankle = if left { 27u64 } else { 28u64 }
+    let width = magnitude(pose[11 * 3] - pose[12 * 3]) * aspect
+    if width < 0.001 || previous[shoulder * 3 + 2] < 0.5 ||
+       previous[elbow * 3 + 2] < 0.5 || previous[wrist * 3 + 2] < 0.5 || dt <= 0.0 { return 0 }
+    let elbow_angle = joint_angle(pose, shoulder, elbow, wrist, aspect)
+    let shoulder_angle = angle_degrees((pose[elbow * 3] - pose[shoulder * 3]) * aspect, pose[shoulder * 3 + 1] - pose[elbow * 3 + 1])
+    let wrist_speed = if pose[hand * 3 + 2] >= 0.5 && previous[hand * 3 + 2] >= 0.5 {
+        magnitude(joint_angle(pose, elbow, wrist, hand, aspect) - joint_angle(previous, elbow, wrist, hand, aspect)) / dt
+    } else {
+        let dx = ((pose[wrist * 3] - previous[wrist * 3]) - (pose[shoulder * 3] - previous[shoulder * 3])) * aspect
+        let dy = (pose[wrist * 3 + 1] - previous[wrist * 3 + 1]) - (pose[shoulder * 3 + 1] - previous[shoulder * 3 + 1])
+        (magnitude(dx) + magnitude(dy)) * 90.0f32 / width / dt
+    }
+    let tuck = magnitude(pose[elbow * 3] - pose[shoulder * 3]) * aspect / width
+    let snap_penalty = if wrist_speed < 150.0 { (150.0f32 - wrist_speed) * 0.04f32 } else { 0.0f32 }
+    let upper = 100.0f32 - tuck * 20.0f32 - magnitude(shoulder_angle - 45.0f32) * 0.25f32 - snap_penalty
+    let knee_angle = if mode == 2 { joint_angle(pose, hip, knee, ankle, aspect) } else { -1.0f32 }
+    let lift = if mode == 2 { magnitude(pose[shoulder * 3] - pose[hip * 3]) * aspect / width } else { 0.0f32 }
+    let score = if mode == 2 { upper - magnitude(knee_angle - 130.0f32) * 0.12f32 - lift * 10.0f32 } else { upper }
+    output[0] = if score < 0.0 { 0.0 } else if score > 100.0 { 100.0 } else { score }
+    output[1] = elbow_angle
+    output[2] = shoulder_angle
+    output[3] = wrist_speed
+    output[4] = knee_angle
+    output[5] = lift
+    output[6] = tuck
+    output[7] = if left { 0.0 } else { 1.0 }
+    mode
+}
+
+@export("track_rim")
+pub fn track_rim(mut state: [f32], candidate: [f32], dt: f32) -> i32 {
+    if state.len() < 7 || candidate.len() < 5 { return 0 }
+    if candidate[4] < 0.5 || candidate[2] <= 0.0 || candidate[3] <= 0.0 {
+        state[2] = state[2] + dt
+        if state[2] > 0.8 { state[0] = 0.0; state[1] = 0.0 }
+        return if state[0] >= 1.0 { 1 } else { 0 }
+    }
+    state[2] = 0.0
+    let tolerance = if state[5] > 0.043 { state[5] * 0.35f32 } else { 0.015f32 }
+    let shift = magnitude(candidate[0] - state[3]) + magnitude(candidate[1] - state[4])
+    let resize = magnitude(candidate[2] - state[5])
+    if state[1] == 0.0 || shift > tolerance || resize > tolerance {
+        state[0] = 0.0
+        state[1] = 1.0
+        state[3] = candidate[0]; state[4] = candidate[1]
+        state[5] = candidate[2]; state[6] = candidate[3]
+        return 0
+    }
+    state[1] = state[1] + 1.0
+    for i in 0..4 {
+        state[3 + i] = state[3 + i] * 0.7f32 + candidate[i] * 0.3f32
+    }
+    if state[1] >= 3.0 { state[0] = 1.0 }
+    if state[0] >= 1.0 { 1 } else { 0 }
+}
+
+@export("track_ball")
+pub fn track_ball(mut state: [f32], rim: [f32], ball: [f32], dt: f32) -> i32 {
+    if state.len() < 6 || rim.len() < 7 || ball.len() < 3 { return 0 }
+    if rim[0] < 1.0 { state[2] = 0.0; state[3] = 0.0; return 0 }
+    if state[4] > 0.0 {
+        state[4] = state[4] - dt
+        return 0
+    }
+    state[2] = state[2] + dt
+    if ball[2] < 0.4 {
+        if state[3] == 1.0 && state[2] > 1.2 {
+            state[3] = 0.0; state[4] = 1.0; state[5] = -1.0
+            return 2
+        }
+        return 0
+    }
+    let range = if rim[5] * 3.0f32 > 0.12 { rim[5] * 3.0f32 } else { 0.12f32 }
+    if state[3] == 0.0 {
+        if ball[1] < rim[4] && magnitude(ball[0] - rim[3]) < range &&
+           rim[4] - ball[1] < range {
+            state[3] = 1.0; state[2] = 0.0
+        }
+    } else {
+        let dx = ball[0] - state[0]
+        let dy = ball[1] - state[1]
+        if state[1] < rim[4] && ball[1] >= rim[4] && dy > 0.0 {
+            let crossing = state[0] + dx * (rim[4] - state[1]) / dy
+            state[5] = angle_degrees(dy, magnitude(dx))
+            state[3] = 0.0; state[4] = 1.0; state[2] = 0.0
+            return if magnitude(crossing - rim[3]) <= rim[5] * 0.5f32 { 1 } else { 2 }
+        }
+        if state[2] > 3.0 || magnitude(ball[0] - rim[3]) > range * 1.5f32 {
+            state[3] = 0.0; state[4] = 1.0; state[5] = -1.0
+            return 2
+        }
+    }
+    state[0] = ball[0]; state[1] = ball[1]
+    0
+}
+
 test "smoothing follows a changing input" {
     let raw = [1.0f32]
     let filtered = [0.0f32]

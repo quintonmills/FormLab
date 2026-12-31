@@ -1,3 +1,10 @@
+export interface ShotResult {
+  outcome: 'make' | 'miss'
+  timeMs: number
+  formScore: number | null
+  entryAngle: number | null
+}
+
 export interface RecordingEntry {
   id: string
   createdAt: number
@@ -8,6 +15,7 @@ export interface RecordingEntry {
   bytes: number
   complete: boolean
   overlay?: boolean
+  shots?: ShotResult[]
 }
 
 interface Chunk {
@@ -93,7 +101,7 @@ export async function deleteRecording(id: string): Promise<void> {
 }
 
 export interface RecordingCapture {
-  stop(): Promise<RecordingEntry>
+  stop(shots?: readonly ShotResult[]): Promise<RecordingEntry>
 }
 
 export async function beginRecording(
@@ -158,7 +166,8 @@ export async function beginRecording(
     throw error
   }
   return {
-    stop: () => {
+    stop: shots => {
+      if (shots) entry.shots = shots.map(shot => ({ ...shot }))
       if (recorder.state !== 'inactive') { stopping = true; recorder.stop() }
       return completed
     },

@@ -2,11 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, Clapperboard, Copy, Share2, Square, Upload, X } from 'lucide-react'
 import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
 import { drawCameraRecording } from './engine/composite'
-import { advancePhase, JOINTS, PHASES, solve, STRIDE } from './engine/jsFallback'
+import { fallbackContext } from './engine/context'
+import type { BodyMode, ContextEngine } from './engine/context'
+import { BasketballDetector } from './engine/detector'
+import type { DetectionFrame } from './engine/detector'
+import { advancePhase, JOINTS, PHASES, STRIDE } from './engine/jsFallback'
 import type { Metrics, Mode, Phase, PhaseAdvance, Smoother } from './engine/jsFallback'
 import { PoseTracker } from './engine/poseTracker'
 import { beginRecording } from './engine/recordings'
-import type { RecordingCapture } from './engine/recordings'
+import type { RecordingCapture, ShotResult } from './engine/recordings'
 import { createSmoother, smoothPose } from './engine/wasm'
 import { RecordingHistory } from './components/RecordingHistory'
 import './App.css'
@@ -17,6 +21,8 @@ type SessionStats = { count: number; scoreSum: number; angleSum: number; angleCo
 type Summary = { blueprint: Blueprint; count: number; score: number | null; angle: number | null; elbow: number | null }
 const BLUEPRINT: Blueprint = { name: 'Pro Guard', mode: 'shot', arc: 48 }
 const EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]]
+type BallPoint = { x: number; y: number; time: number }
+type HoopStats = { made: number; attempted: number; last: { outcome: 'make' | 'miss'; score: number | null; angle: number | null; time: number } | null }
 const newStats = (): SessionStats => ({ count: 0, scoreSum: 0, angleSum: 0, angleCount: 0, elbowSum: 0, elbowCount: 0 })
 const formatAngle = (value: number | null) => value === null ? '—' : `${Math.round(value)}°`
 const average = (sum: number, count: number) => count ? Math.round(sum / count) : null
@@ -25,7 +31,7 @@ function makeSummary(stats: SessionStats, blueprint: Blueprint): Summary {
   return { blueprint, count: stats.count, score: average(stats.scoreSum, stats.count), angle: average(stats.angleSum, stats.angleCount), elbow: average(stats.elbowSum, stats.elbowCount) }
 }
 
-function draw(ctx: CanvasRenderingContext2D, p: Float32Array, width: number, height: number, mode: Mode, aspect: number) {
+function draw(ctx: CanvasRenderingContext2D, p: Float32Array, width: number, height: number, mode: Mode, aspect: number, bodyMode: BodyMode, leftHand: boolean, rim: Float32Array, trail: readonly BallPoint[], stats: HoopStats, now: number) {
   ctx.clearRect(0, 0, width, height)
   const imageWidth = Math.max(width, height * aspect)
   const imageHeight = imageWidth / aspect
@@ -37,16 +43,19 @@ function draw(ctx: CanvasRenderingContext2D, p: Float32Array, width: number, hei
   ctx.lineWidth = line; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
   ctx.strokeStyle = '#a8ff76'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 12
   for (const [a, b] of EDGES) {
+    if (bodyMode !== 2 && (a > 16 || b > 16)) continue
     if (!seen(a) || !seen(b)) continue
     ctx.beginPath(); ctx.moveTo(x(a), y(a)); ctx.lineTo(x(b), y(b)); ctx.stroke()
   }
   ctx.shadowBlur = 0
   for (const i of [11,12,13,14,15,16,23,24,25,26,27,28]) {
+    if (bodyMode !== 2 && i > 16) continue
     if (!seen(i)) continue
     ctx.fillStyle = '#d7ffc1'; ctx.beginPath(); ctx.arc(x(i), y(i), line * 1.35, 0, Math.PI * 2); ctx.fill()
   }
-  const joint = mode === 'shot' ? 14 : 26
-  const a = mode === 'shot' ? 12 : 24, b = mode === 'shot' ? 16 : 28
+  const joint = mode === 'shot' ? leftHand ? 13 : 14 : leftHand ? 25 : 26
+  const a = mode === 'shot' ? leftHand ? 11 : 12 : leftHand ? 23 : 24
+  const b = mode === 'shot' ? leftHand ? 15 : 16 : leftHand ? 27 : 28
   if (seen(a) && seen(joint) && seen(b)) {
     const start = Math.atan2(y(a) - y(joint), x(a) - x(joint))
     const end = Math.atan2(y(b) - y(joint), x(b) - x(joint))
@@ -54,17 +63,34 @@ function draw(ctx: CanvasRenderingContext2D, p: Float32Array, width: number, hei
     ctx.strokeStyle = '#d4ffc4'; ctx.lineWidth = Math.max(1.5, line * .65)
     ctx.beginPath(); ctx.arc(x(joint), y(joint), imageHeight * .035, start, start + delta, delta < 0); ctx.stroke()
   }
-  // This is an illustrative arm-direction guide, not a tracked ball trajectory.
-  if (mode === 'shot' && seen(14) && seen(16)) {
-    const dx = x(16) - x(14), dy = y(16) - y(14), length = Math.hypot(dx, dy)
-    if (length > 2) {
-      const ux = dx / length, uy = dy / length, reach = imageHeight * .19
-      ctx.strokeStyle = 'rgba(186,255,142,.75)'; ctx.lineWidth = Math.max(1.5, line * .55)
-      ctx.shadowColor = '#9bff6d'; ctx.shadowBlur = 12; ctx.setLineDash([line * 2, line * 2.5])
-      ctx.beginPath(); ctx.moveTo(x(16), y(16))
-      ctx.quadraticCurveTo(x(16) + ux * reach * .55, y(16) + uy * reach - reach * .22, x(16) + ux * reach, y(16) + uy * reach + reach * .2)
-      ctx.stroke(); ctx.setLineDash([]); ctx.shadowBlur = 0
+  if (rim[0] >= 1) {
+    ctx.strokeStyle = '#b7ff83'; ctx.lineWidth = line
+    ctx.strokeRect(left + (rim[3] - rim[5] / 2) * imageWidth, top + (rim[4] - rim[6] / 2) * imageHeight, rim[5] * imageWidth, rim[6] * imageHeight)
+    if (trail.length > 1) {
+      ctx.strokeStyle = '#faffc4'; ctx.lineWidth = Math.max(2, line)
+      ctx.shadowColor = '#b7ff83'; ctx.shadowBlur = 10
+      ctx.beginPath()
+      trail.forEach((point, index) => {
+        const px = left + point.x * imageWidth, py = top + point.y * imageHeight
+        if (index === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py)
+      })
+      ctx.stroke(); ctx.shadowBlur = 0
     }
+    const text = `${stats.made} / ${stats.attempted} · ${stats.attempted ? Math.round(stats.made / stats.attempted * 100) : 0}% FG (est.)`
+    ctx.font = `bold ${Math.max(14, width * .035)}px sans-serif`
+    const pad = Math.max(12, width * .03), boxWidth = ctx.measureText(text).width + pad * 2
+    const boxHeight = Math.max(35, width * .09), bx = (width - boxWidth) / 2, by = Math.max(38, height * .06)
+    ctx.fillStyle = 'rgba(0,0,0,.75)'; ctx.fillRect(bx, by, boxWidth, boxHeight)
+    ctx.fillStyle = '#d9ffc2'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    ctx.fillText(text, width / 2, by + boxHeight / 2)
+    if (stats.last && now - stats.last.time < 1800) {
+      const { outcome, score, angle } = stats.last
+      const detail = `${outcome.toUpperCase()}? · FORM ${score === null ? '—' : `${score}%`} · ENTRY ${angle === null ? '—' : `${Math.round(angle)}°`}`
+      const detailWidth = ctx.measureText(detail).width + pad * 2
+      ctx.fillStyle = 'rgba(0,0,0,.75)'; ctx.fillRect((width - detailWidth) / 2, by + boxHeight + 5, detailWidth, boxHeight)
+      ctx.fillStyle = '#d9ffc2'; ctx.fillText(detail, width / 2, by + boxHeight * 1.5 + 5)
+    }
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
   }
 }
 
@@ -105,6 +131,7 @@ function App() {
   const [source, setSource] = useState<Source>('camera')
   const [running, setRunning] = useState(false)
   const [status, setStatus] = useState('')
+  const [detectorError, setDetectorError] = useState('')
   const [summary, setSummary] = useState<Summary | null>(null)
   const [card, setCard] = useState<File | null>(null)
   const [shareMessage, setShareMessage] = useState('')
@@ -126,6 +153,21 @@ function App() {
   const detectorPromiseRef = useRef<Promise<PoseLandmarker> | null>(null)
   const smootherRef = useRef<Smoother>(smoothPose)
   const trackerRef = useRef(new PoseTracker())
+  const contextRef = useRef<ContextEngine>(fallbackContext)
+  const basketballRef = useRef<BasketballDetector | null>(null)
+  const bodyModeRef = useRef<BodyMode>(0)
+  const poseRef = useRef(new Float32Array(JOINTS * 3))
+  const previousPoseRef = useRef(new Float32Array(JOINTS * 3))
+  const formOutputRef = useRef(new Float32Array(8))
+  const formScoreRef = useRef<number | null>(null)
+  const rimRef = useRef(new Float32Array(7))
+  const ballRef = useRef(new Float32Array(6))
+  const trailRef = useRef<BallPoint[]>([])
+  const hoopStatsRef = useRef<HoopStats>({ made: 0, attempted: 0, last: null })
+  const shotResultsRef = useRef<ShotResult[]>([])
+  const recordingActiveRef = useRef(false)
+  const recordingStartedRef = useRef(0)
+  const detectionTimeRef = useRef(0)
   const phaseStateRef = useRef(new Float32Array(3))
   const advanceRef = useRef<PhaseAdvance>(advancePhase)
   const rawRef = useRef(new Float32Array(JOINTS * STRIDE))
@@ -141,7 +183,7 @@ function App() {
 
   useEffect(() => {
     let active = true
-    createSmoother().then(e => { if (active) { smootherRef.current = e.smooth; advanceRef.current = e.advance } })
+    createSmoother().then(e => { if (active) { smootherRef.current = e.smooth; advanceRef.current = e.advance; contextRef.current = e.context } })
       .catch(error => { console.error('Blood Wasm unavailable:', error) })
     return () => { active = false }
   }, [])
@@ -175,7 +217,7 @@ function App() {
   useEffect(() => () => {
     requestRef.current++
     const recording = recordingRef.current; recordingRef.current = null
-    if (recording) void recording.stop().catch(error => console.error('Could not save recording on exit:', error))
+    if (recording) void recording.stop(shotResultsRef.current).catch(error => console.error('Could not save recording on exit:', error))
     stopMedia()
     const detector = detectorRef.current, pending = detectorPromiseRef.current
     detectorRef.current = null; detectorPromiseRef.current = null
@@ -187,6 +229,8 @@ function App() {
   const resetTracking = useCallback(() => {
     trackerRef.current.reset(); phaseStateRef.current[0] = 0; phaseStateRef.current[2] = 0
     initializedRef.current = false; releaseRef.current = null; depthRef.current = null
+    poseRef.current.fill(0); previousPoseRef.current.fill(0); bodyModeRef.current = 0; formScoreRef.current = null
+    rimRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; detectionTimeRef.current = 0
   }, [])
 
   const loadDetector = useCallback(async () => {
@@ -223,7 +267,8 @@ function App() {
         if (streamRef.current !== stream) return
         const currentRequest = ++requestRef.current
         const recording = recordingRef.current; recordingRef.current = null
-        const finishing = recording?.stop()
+        recordingActiveRef.current = false
+        const finishing = recording?.stop(shotResultsRef.current)
         stopMedia(); setRunning(false); setRecordingActive(false); setLoading(Boolean(finishing))
         setStatus('Camera stopped unexpectedly. Tap Record to retry.')
         if (finishing) void finishing.then(() => {
@@ -262,6 +307,7 @@ function App() {
     setLoading(true); setStatus(''); setToast(null)
     statsRef.current = newStats(); phaseStateRef.current.fill(0)
     releaseRef.current = null; depthRef.current = null
+    shotResultsRef.current = []; hoopStatsRef.current = { made: 0, attempted: 0, last: null }; ballRef.current.fill(0)
     try {
       const video = videoRef.current, overlay = canvasRef.current
       if (!video || !overlay || !streamRef.current) throw new Error('Camera or pose overlay unavailable.')
@@ -278,14 +324,15 @@ function App() {
       const onRecordingFailure = (error: Error) => {
         console.error('Recording failed:', error)
         if (request !== requestRef.current) return
-        requestRef.current++; recordingRef.current = null; recordingCanvasRef.current = null
+        requestRef.current++; recordingRef.current = null; recordingCanvasRef.current = null; recordingActiveRef.current = false
         setRecordingActive(false); setLoading(false); setStatus(`Recording failed: ${error.message}`)
       }
       let recording: RecordingCapture
       try { recording = await beginRecording(captureStream, 'camera', blueprint.name, onRecordingFailure) }
       catch (error) { captureStream.getTracks().forEach(track => track.stop()); throw error }
       if (request !== requestRef.current) { await recording.stop(); return }
-      recordingRef.current = recording; setRecordingActive(true); setLoading(false)
+      recordingRef.current = recording; recordingActiveRef.current = true; recordingStartedRef.current = performance.now()
+      setRecordingActive(true); setLoading(false)
     } catch (error) {
       if (request === requestRef.current) {
         recordingCanvasRef.current = null; setLoading(false)
@@ -298,6 +345,7 @@ function App() {
     const request = ++requestRef.current
     stopMedia(); resetTracking(); setRunning(false); setLoading(true); setStatus('')
     statsRef.current = newStats(); phaseStateRef.current.fill(0)
+    shotResultsRef.current = []; hoopStatsRef.current = { made: 0, attempted: 0, last: null }
     try {
       await loadDetector()
       if (request !== requestRef.current) return
@@ -319,7 +367,8 @@ function App() {
   const stop = useCallback(async () => {
     const request = ++requestRef.current
     const recording = recordingRef.current; recordingRef.current = null
-    const finishing = recording?.stop()
+    recordingActiveRef.current = false
+    const finishing = recording?.stop(shotResultsRef.current)
     recordingCanvasRef.current = null
     if (source === 'video') { stopMedia(); setRunning(false) }
     setRecordingActive(false); setLoading(true); setToast(null)
@@ -336,6 +385,61 @@ function App() {
 
   useEffect(() => {
     if (!running) return
+    let active = true, lastTimestamp = 0
+    const rimState = rimRef.current, ballState = ballRef.current
+    const onFrame = (frame: DetectionFrame) => {
+      if (!active) return
+      const dt = lastTimestamp ? Math.max(.001, Math.min(3, (frame.timestamp - lastTimestamp) / 1000)) : .1
+      lastTimestamp = frame.timestamp; detectionTimeRef.current = performance.now()
+      const rim = rimRef.current, candidate = frame.rim
+        ? new Float32Array([frame.rim.x, frame.rim.y, frame.rim.width, frame.rim.height, frame.rim.confidence])
+        : new Float32Array(5)
+      const context = contextRef.current
+      try {
+        const locked = context.trackRim(rim, candidate, dt)
+        if (!locked) { ballRef.current.fill(0); trailRef.current = []; return }
+        if (frame.ball) {
+          trailRef.current = [...trailRef.current.filter(point => frame.timestamp - point.time <= 2500), { x: frame.ball.x, y: frame.ball.y, time: frame.timestamp }].slice(-20)
+        } else trailRef.current = trailRef.current.filter(point => frame.timestamp - point.time <= 1200)
+        if (!bodyModeRef.current || (recordingActiveRef.current && frame.timestamp < recordingStartedRef.current)) { ballRef.current.fill(0); return }
+        const ball = frame.ball ? new Float32Array([frame.ball.x, frame.ball.y, frame.ball.confidence]) : new Float32Array(3)
+        const result = context.trackBall(ballRef.current, rim, ball, dt)
+        if (result === 1 || result === 2) {
+          const stats = hoopStatsRef.current
+          stats.attempted++; if (result === 1) stats.made++
+          const outcome = result === 1 ? 'make' : 'miss'
+          const entryAngle = ballRef.current[5] < 0 ? null : ballRef.current[5]
+          stats.last = { outcome, score: formScoreRef.current, angle: entryAngle, time: performance.now() }
+          if (recordingActiveRef.current) shotResultsRef.current.push({
+            outcome,
+            timeMs: Math.max(0, Math.round(frame.timestamp - recordingStartedRef.current)),
+            formScore: formScoreRef.current,
+            entryAngle,
+          })
+        }
+      } catch (error) {
+        console.error('Blood basketball tracking failed:', error)
+        contextRef.current = fallbackContext; rim.fill(0); ballRef.current.fill(0); trailRef.current = []
+      }
+    }
+    const onError = (message: string) => {
+      if (!active) return
+      console.error('Basketball detection unavailable:', message)
+      rimRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; detectionTimeRef.current = 0
+      setDetectorError('Ball and hoop detection unavailable. Form tracking is still active.')
+    }
+    let detector: BasketballDetector | null = null
+    try { detector = new BasketballDetector(onFrame, onError, () => { if (active) setDetectorError('') }); basketballRef.current = detector }
+    catch (error) { onError(error instanceof Error ? error.message : 'Unable to start basketball detection.') }
+    return () => {
+      active = false; detector?.close()
+      if (basketballRef.current === detector) basketballRef.current = null
+      rimState.fill(0); ballState.fill(0); trailRef.current = []; detectionTimeRef.current = 0
+    }
+  }, [running, source])
+
+  useEffect(() => {
+    if (!running) return
     let frame = 0, lastVideo = -1, lastFrame = 0
     let previousPhase: Phase = 'Set'
     const raw = rawRef.current, filtered = filteredRef.current, previous = previousRef.current, velocity = velocityRef.current
@@ -343,7 +447,8 @@ function App() {
       console.error(label, error)
       const request = ++requestRef.current
       const recording = recordingRef.current; recordingRef.current = null
-      const finishing = recording?.stop()
+      recordingActiveRef.current = false
+      const finishing = recording?.stop(shotResultsRef.current)
       stopMedia(); setRunning(false); setRecordingActive(false); setLoading(true)
       void (async () => {
         try { if (finishing) await finishing; if (request === requestRef.current) setStatus(`${label} Tap Record to retry.`) }
@@ -354,6 +459,10 @@ function App() {
     const tick = (now: number) => {
       const video = videoRef.current
       let haveFrame = false
+      if (video && video.readyState >= 2) basketballRef.current?.submit(video, now)
+      if (detectionTimeRef.current && now - detectionTimeRef.current > 2000) {
+        rimRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; detectionTimeRef.current = 0
+      }
       if (video && detectorRef.current && video.readyState >= 2 && video.currentTime !== lastVideo) {
         lastVideo = video.currentTime
         try { trackerRef.current.update(detectorRef.current.detectForVideo(video, now).landmarks[0], raw, filtered, now); haveFrame = true }
@@ -374,8 +483,33 @@ function App() {
         }
         for (let i = 0; i < JOINTS; i++) filtered[i * STRIDE + 3] = raw[i * STRIDE + 3]
         const aspect = !video?.videoHeight ? 1 : video.videoWidth / video.videoHeight
+        const pose = poseRef.current, previousPose = previousPoseRef.current, output = formOutputRef.current
+        for (let i = 0; i < JOINTS; i++) {
+          pose[i * 3] = filtered[i * STRIDE]; pose[i * 3 + 1] = filtered[i * STRIDE + 1]
+          pose[i * 3 + 2] = trackerRef.current.confidence[i]
+        }
+        let formMode: BodyMode
+        try {
+          bodyModeRef.current = contextRef.current.bodyMode(pose)
+          formMode = contextRef.current.formFrame(pose, previousPose, output, dt, aspect)
+        } catch (error) {
+          console.error('Blood form solver failed; using JavaScript:', error)
+          contextRef.current = fallbackContext
+          bodyModeRef.current = fallbackContext.bodyMode(pose)
+          formMode = fallbackContext.formFrame(pose, previousPose, output, dt, aspect)
+        }
+        previousPose.set(pose)
+        formScoreRef.current = formMode ? Math.round(output[0]) : null
         if (recordingActive || source === 'video') {
-          const metrics = solve(filtered, blueprint.mode, blueprint.arc, aspect, trackerRef.current.observed)
+          const metrics: Metrics = {
+            elbow: formMode ? output[1] : null,
+            shoulder: formMode ? output[2] : null,
+            knee: formMode === 2 ? output[4] : null,
+            torso: formMode === 2 ? output[5] : null,
+            arc: formMode ? output[2] : null,
+            score: formScoreRef.current,
+            cue: '',
+          }
           const value = blueprint.mode === 'shot' ? metrics.elbow : metrics.knee
           const valid = metrics.score !== null && value !== null
           if (!valid) { releaseRef.current = null; depthRef.current = null }
@@ -410,7 +544,8 @@ function App() {
           const rect = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2)
           const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr)
           if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-          const ctx = canvas.getContext('2d'); if (ctx) draw(ctx, filtered, w, h, blueprint.mode, aspect)
+          const ctx = canvas.getContext('2d')
+          if (ctx) draw(ctx, filtered, w, h, blueprint.mode, aspect, bodyModeRef.current, pose[15 * 3 + 1] < pose[16 * 3 + 1], rimRef.current, trailRef.current, hoopStatsRef.current, now)
           if (source === 'camera' && video && recordingCanvasRef.current) {
             try { drawCameraRecording(recordingCanvasRef.current, video, canvas) }
             catch (error) { failFrame('Overlay recording failed.', error); return }
@@ -458,7 +593,7 @@ function App() {
     {toast && <div className="rep-toast" role="status"><span>✦</span> <strong>{toast.score}</strong><i>•</i>{toast.text}</div>}
 
     <div className="bottom-zone">
-      {status && <div className="status-message" role="status">{status}</div>}
+      {(status || detectorError) && <div className="status-message" role="status">{status || detectorError}</div>}
       <div className="session-controls">
         <button className="footer-button" aria-label="Past recordings" title={sessionActive ? 'Stop the session to view recordings' : 'Past recordings'} disabled={sessionActive || loading} onClick={() => setHistoryOpen(true)}><Clapperboard size={21}/></button>
         <div className="start-wrap"><button className={`start-button ${sessionActive ? 'stop-button' : ''}`} disabled={loading} aria-label={sessionActive ? recordingActive ? 'Stop recording' : 'Stop analysis' : 'Start recording'} onClick={() => sessionActive ? void stop() : void startRecording()}>{loading ? <span className="spinner"/> : sessionActive ? <Square size={23} fill="currentColor"/> : <span className="record-dot"/>}</button></div>

@@ -4,6 +4,35 @@ import assert from 'node:assert/strict'
 import { demoPose } from '../src/engine/demo.ts'
 import { advancePhase, smoothPose, solve } from '../src/engine/jsFallback.ts'
 import { PoseTracker } from '../src/engine/poseTracker.ts'
+import { fallbackContext } from '../src/engine/context.ts'
+
+async function bloodContext() {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const e = instance.exports
+  e.__wasm_call_ctors?.()
+  const sizes = [99, 99, 8, 7, 5, 6, 3]
+  const pointers = sizes.map(size => e.blood_alloc(size * 4, 16))
+  const views = pointers.map((pointer, index) => new Float32Array(e.memory.buffer, pointer, sizes[index]))
+  return {
+    bodyMode(pose) { views[0].set(pose); return e.body_mode(pointers[0], 99) },
+    formFrame(pose, previous, output, dt, aspect) {
+      views[0].set(pose); views[1].set(previous)
+      const result = e.form_frame(pointers[0], 99, pointers[1], 99, pointers[2], 8, dt, aspect)
+      if (result) output.set(views[2])
+      return result
+    },
+    trackRim(state, candidate, dt) {
+      views[3].set(state); views[4].set(candidate)
+      const result = e.track_rim(pointers[3], 7, pointers[4], 5, dt)
+      state.set(views[3]); return Boolean(result)
+    },
+    trackBall(state, rim, ball, dt) {
+      views[5].set(state); views[3].set(rim); views[6].set(ball)
+      const result = e.track_ball(pointers[5], 6, pointers[3], 7, pointers[6], 3, dt)
+      state.set(views[5]); return result
+    },
+  }
+}
 
 test('Blood smoothing agrees with the JavaScript fallback', async () => {
   const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
@@ -112,4 +141,61 @@ test('Blood phase detection agrees with JavaScript across reps and tracking loss
     assert.deepEqual([...wasmState], [...jsState])
   }
   assert.ok(jsState[1] > 0)
+})
+
+test('body framing honors actual confidence and switches between upper and full body', async () => {
+  const blood = await bloodContext(), pose = new Float32Array(99)
+  for (const i of [11, 12, 13, 14, 15, 16]) pose[i * 3 + 2] = .5
+  assert.equal(blood.bodyMode(pose), 1)
+  for (const i of [23, 24, 25, 26, 27, 28]) pose[i * 3 + 2] = .5
+  assert.equal(blood.bodyMode(pose), 2)
+  pose[28 * 3 + 2] = .49
+  assert.equal(blood.bodyMode(pose), 1)
+  pose[14 * 3 + 2] = .49
+  assert.equal(blood.bodyMode(pose), 0)
+  assert.equal(fallbackContext.bodyMode(pose), 0)
+})
+
+test('Blood and fallback form scores agree for partial and full-body frames', async () => {
+  const blood = await bloodContext(), raw = new Float32Array(132), pose = new Float32Array(99)
+  demoPose(700, 'shot', raw)
+  for (let i = 0; i < 33; i++) {
+    pose[i * 3] = raw[i * 4]; pose[i * 3 + 1] = raw[i * 4 + 1]; pose[i * 3 + 2] = 1
+  }
+  const previous = new Float32Array(pose); previous[16 * 3 + 1] += .02
+  for (const full of [false, true]) {
+    for (const i of [23, 24, 25, 26, 27, 28]) pose[i * 3 + 2] = full ? 1 : 0
+    const wasm = new Float32Array(8), js = new Float32Array(8)
+    assert.equal(blood.formFrame(pose, previous, wasm, .033, 1), full ? 2 : 1)
+    assert.equal(fallbackContext.formFrame(pose, previous, js, .033, 1), full ? 2 : 1)
+    for (let i = 0; i < 8; i++) assert.ok(Math.abs(wasm[i] - js[i]) < .02, `output ${i}: ${wasm[i]} vs ${js[i]}`)
+  }
+})
+
+test('Blood and fallback lock stable rims and unlock on loss or camera movement', async () => {
+  const blood = await bloodContext(), wasm = new Float32Array(7), js = new Float32Array(7)
+  const frames = [
+    [.5, .4, .1, .03, .9], [.5, .4, .1, .03, .9], [.5, .4, .1, .03, .9],
+    [.54, .4, .1, .03, .9], [.54, .4, .1, .03, .9], [.54, .4, .1, .03, .9],
+    [0, 0, 0, 0, 0],
+  ]
+  const expected = [false, false, true, false, false, true, false]
+  frames.forEach((frame, i) => {
+    const candidate = new Float32Array(frame), dt = i === 6 ? 1 : .1
+    assert.equal(blood.trackRim(wasm, candidate, dt), expected[i])
+    assert.equal(fallbackContext.trackRim(js, candidate, dt), expected[i])
+  })
+})
+
+test('Blood and fallback guess a make or miss when a ball crosses a locked rim', async () => {
+  const blood = await bloodContext(), rim = new Float32Array([1, 3, 0, .5, .5, .1, .03])
+  for (const [x, expected] of [[.5, 1], [.62, 2]]) {
+    const wasm = new Float32Array(6), js = new Float32Array(6)
+    for (const [y, result] of [[.42, 0], [.55, expected], [.56, 0]]) {
+      const ball = new Float32Array([x, y, .9])
+      assert.equal(blood.trackBall(wasm, rim, ball, .1), result)
+      assert.equal(fallbackContext.trackBall(js, rim, ball, .1), result)
+    }
+    assert.ok(wasm[5] > 80)
+  }
 })

@@ -12,10 +12,11 @@ const MIN_VISIBILITY = 0.35
 
 export class PoseTracker {
   readonly observed = new Uint8Array(JOINTS)
+  readonly confidence = new Float32Array(JOINTS)
   private lastSeen = new Float64Array(JOINTS).fill(-Infinity)
 
   reset() {
-    this.observed.fill(0)
+    this.observed.fill(0); this.confidence.fill(0)
     this.lastSeen.fill(-Infinity)
   }
 
@@ -28,6 +29,7 @@ export class PoseTracker {
         Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z) &&
         point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1
       this.observed[i] = seen ? 1 : 0
+      this.confidence[i] = seen ? Math.max(0, Math.min(1, point.visibility ?? 1)) : 0
       if (seen) {
         const reacquired = now - this.lastSeen[i] > HOLD_MS
         raw[offset] = point.x

@@ -91,6 +91,11 @@ export function RecordingHistory({ onClose }: { onClose: () => void }) {
         {busy && !videoUrl && <p className="history-note" role="status">Opening video…</p>}
         {videoUrl && <video className="recording-video" controls playsInline src={videoUrl} onError={() => setError('This browser could not play the saved video. Try downloading it.')}/>}
         <p className="history-note">{selected.source === 'camera' && !selected.overlay ? 'This older camera video was saved without audio or the pose overlay.' : 'Video is saved without audio, with the pose overlay when tracking is visible.'}{!selected.complete && ' This recording was not finalized and may not play.'}</p>
+        {!!selected.shots?.length && <div className="recording-shots">
+          <strong>Estimated shots: {selected.shots.filter(shot => shot.outcome === 'make').length} / {selected.shots.length} ({Math.round(selected.shots.filter(shot => shot.outcome === 'make').length / selected.shots.length * 100)}%)</strong>
+          {selected.shots.map((shot, index) => <p key={index}>{index + 1}. {shot.outcome === 'make' ? 'Make' : 'Miss'} · Form {shot.formScore === null ? '—' : `${shot.formScore}%`} · Entry {shot.entryAngle === null ? '—' : `${Math.round(shot.entryAngle)}°`}</p>)}
+          <small>Outcomes and angles are camera-based guesses.</small>
+        </div>}
         {videoUrl && <a className="recording-download" href={videoUrl} download={`formlab-${selected.createdAt}.${selected.mimeType.includes('mp4') ? 'mp4' : 'webm'}`}><Download size={16}/> Save video</a>}
         {!confirmDelete ? <button className="recording-delete" onClick={() => setConfirmDelete(true)}><Trash2 size={16}/> Delete recording</button>
           : <div className="delete-confirm"><span>Delete this video? This can’t be undone.{!selected.complete && ' It may still be recording in another tab.'}</span><div><button onClick={() => setConfirmDelete(false)}>Cancel</button><button disabled={busy} onClick={() => void remove()}>Delete</button></div></div>}
