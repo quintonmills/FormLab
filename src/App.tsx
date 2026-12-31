@@ -10,46 +10,50 @@ import { JOINTS, STRIDE } from './engine/jsFallback'
 import type { Smoother } from './engine/jsFallback'
 import { PoseTracker } from './engine/poseTracker'
 import { PoseDetector } from './engine/poseDetector'
-import { FrameGate, VisualBall } from './engine/rendering'
+import { BallTrail, FrameGate, VisualBall } from './engine/rendering'
 import { saveSession } from './engine/sessions'
 import type { SessionEntry } from './engine/sessions'
 import { createSmoother, smoothPose } from './engine/wasm'
 import './App.css'
 
 const EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]]
-type BallPoint = { x: number; y: number; time: number }
+const DRAW_JOINTS = [11,12,13,14,15,16,23,24,25,26,27,28]
 type Pulse = { x: number; y: number; time: number }
 type ShotToast = { made: boolean; time: number }
 type WorkingStats = { shooting: boolean; dribble: boolean; scoreSum: number; scoreCount: number }
 
-function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: readonly BallPoint[], ball: { x: number; y: number } | null, pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number) {
+function poseX(pose: Float32Array, i: number, left: number, width: number) { return left + pose[i * STRIDE] * width }
+function poseY(pose: Float32Array, i: number, top: number, height: number) { return top + pose[i * STRIDE + 1] * height }
+function seen(pose: Float32Array, i: number) { return pose[i * STRIDE + 3] >= .35 }
+
+function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: BallTrail, ball: { x: number; y: number } | null, pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number) {
   ctx.clearRect(0, 0, width, height)
   const imageWidth = Math.max(width, height * aspect), imageHeight = imageWidth / aspect
   const left = (width - imageWidth) / 2, top = (height - imageHeight) / 2
-  const x = (i: number) => left + pose[i * STRIDE] * imageWidth
-  const y = (i: number) => top + pose[i * STRIDE + 1] * imageHeight
-  const seen = (i: number) => pose[i * STRIDE + 3] >= .35
   const line = Math.max(2, width / 260)
   ctx.lineWidth = line; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
   ctx.strokeStyle = '#a8ff76'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 12
-  for (const [a, b] of EDGES) {
+  for (let i = 0; i < EDGES.length; i++) {
+    const a = EDGES[i][0], b = EDGES[i][1]
     if (bodyMode !== 2 && (a > 16 || b > 16)) continue
-    if (!seen(a) || !seen(b)) continue
-    ctx.beginPath(); ctx.moveTo(x(a), y(a)); ctx.lineTo(x(b), y(b)); ctx.stroke()
+    if (!seen(pose, a) || !seen(pose, b)) continue
+    ctx.beginPath(); ctx.moveTo(poseX(pose, a, left, imageWidth), poseY(pose, a, top, imageHeight)); ctx.lineTo(poseX(pose, b, left, imageWidth), poseY(pose, b, top, imageHeight)); ctx.stroke()
   }
   ctx.shadowBlur = 0
-  for (const i of [11,12,13,14,15,16,23,24,25,26,27,28]) {
-    if ((bodyMode !== 2 && i > 16) || !seen(i)) continue
-    ctx.fillStyle = '#d7ffc1'; ctx.beginPath(); ctx.arc(x(i), y(i), line * 1.35, 0, Math.PI * 2); ctx.fill()
+  for (let j = 0; j < DRAW_JOINTS.length; j++) {
+    const i = DRAW_JOINTS[j]
+    if ((bodyMode !== 2 && i > 16) || !seen(pose, i)) continue
+    ctx.fillStyle = '#d7ffc1'; ctx.beginPath(); ctx.arc(poseX(pose, i, left, imageWidth), poseY(pose, i, top, imageHeight), line * 1.35, 0, Math.PI * 2); ctx.fill()
   }
   const leftHand = pose[15 * STRIDE + 1] < pose[16 * STRIDE + 1]
   const joint = leftHand ? 13 : 14, shoulder = leftHand ? 11 : 12, wrist = leftHand ? 15 : 16
-  if (seen(shoulder) && seen(joint) && seen(wrist)) {
-    const start = Math.atan2(y(shoulder) - y(joint), x(shoulder) - x(joint))
-    const end = Math.atan2(y(wrist) - y(joint), x(wrist) - x(joint))
+  if (seen(pose, shoulder) && seen(pose, joint) && seen(pose, wrist)) {
+    const jointX = poseX(pose, joint, left, imageWidth), jointY = poseY(pose, joint, top, imageHeight)
+    const start = Math.atan2(poseY(pose, shoulder, top, imageHeight) - jointY, poseX(pose, shoulder, left, imageWidth) - jointX)
+    const end = Math.atan2(poseY(pose, wrist, top, imageHeight) - jointY, poseX(pose, wrist, left, imageWidth) - jointX)
     const delta = (end - start + Math.PI * 3) % (Math.PI * 2) - Math.PI
     ctx.strokeStyle = '#d4ffc4'; ctx.lineWidth = Math.max(1.5, line * .65)
-    ctx.beginPath(); ctx.arc(x(joint), y(joint), imageHeight * .035, start, start + delta, delta < 0); ctx.stroke()
+    ctx.beginPath(); ctx.arc(jointX, jointY, imageHeight * .035, start, start + delta, delta < 0); ctx.stroke()
   }
   if (rim[0] >= 1) {
     ctx.strokeStyle = '#b7ff83'; ctx.lineWidth = line
@@ -60,10 +64,11 @@ function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, 
     ctx.lineWidth = now - crossoverAt < 700 ? line * 2 : line
     ctx.shadowColor = '#b7ff83'; ctx.shadowBlur = 10
     ctx.beginPath()
-    trail.forEach((point, index) => {
+    for (let index = 0; index < trail.length; index++) {
+      const point = trail.get(index)
       const px = left + point.x * imageWidth, py = top + point.y * imageHeight
       if (!index) ctx.moveTo(px, py); else ctx.lineTo(px, py)
-    })
+    }
     ctx.stroke(); ctx.shadowBlur = 0
   }
   if (ball) {
@@ -167,7 +172,7 @@ function App() {
   const initializedRef = useRef(false)
   const detectionTimeRef = useRef(0)
   const poseTimeRef = useRef(0)
-  const trailRef = useRef<BallPoint[]>([])
+  const trailRef = useRef(new BallTrail())
   const pulseRef = useRef<Pulse | null>(null)
   const shotToastRef = useRef<ShotToast | null>(null)
   const crossoverAtRef = useRef(0)
@@ -262,7 +267,7 @@ function App() {
     const request = ++requestRef.current
     stopMedia(); trackerRef.current.reset(); initializedRef.current = false
     poseRef.current.fill(0); previousPoseRef.current.fill(0); poseTimeRef.current = 0
-    rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current.fill(0); trailRef.current = []; visualBallRef.current.reset()
+    rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current.fill(0); trailRef.current.clear(); visualBallRef.current.reset()
     setRunning(false); setLoading(true); setStatus('')
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access requires HTTPS or localhost.')
@@ -305,7 +310,7 @@ function App() {
     if (sessionRef.current) return
     try {
       const entry: SessionEntry = { id: crypto.randomUUID(), date: Date.now(), drillType: 'unknown', made: 0, attempted: 0, dribbles: 0, maxDpm: 0, formScore: null }
-      activityRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; visualBallRef.current.reset(); pulseRef.current = null; shotToastRef.current = null
+      activityRef.current.fill(0); ballRef.current.fill(0); trailRef.current.clear(); visualBallRef.current.reset(); pulseRef.current = null; shotToastRef.current = null
       workingRef.current = { shooting: false, dribble: false, scoreSum: 0, scoreCount: 0 }
       startedRef.current = performance.now(); lastVoiceRef.current = -5000
       sessionRef.current = entry; setSessionActive(true); setStatus(''); setSaveMessage('')
@@ -319,7 +324,7 @@ function App() {
   useEffect(() => {
     if (!running) return
     let active = true, lastTimestamp = 0, slow = false
-    const rim = rimRef.current, ballState = ballRef.current, activity = activityRef.current, visualBall = visualBallRef.current
+    const rim = rimRef.current, ballState = ballRef.current, activity = activityRef.current, visualBall = visualBallRef.current, trail = trailRef.current
     const say = (text: string) => {
       if (!voiceRef.current || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined' || performance.now() - lastVoiceRef.current < 5000) return
       lastVoiceRef.current = performance.now()
@@ -376,7 +381,7 @@ function App() {
       } catch (error) {
         console.error('Blood basketball tracking failed; using JavaScript:', error)
         contextRef.current = fallbackContext; rim.fill(0); ballState.fill(0)
-        activity[0] = 0; activity[3] = 0; activity[6] = 0; activity[8] = 0; activity[20] = 0; trailRef.current = []
+        activity[0] = 0; activity[3] = 0; activity[6] = 0; activity[8] = 0; activity[20] = 0; trail.clear()
         setDetectorStatus('Tracking restarted using the JavaScript fallback.')
       }
     }
@@ -385,7 +390,7 @@ function App() {
       console.error('Basketball detection unavailable:', message)
       rim.fill(0); ballState.fill(0)
       activity[0] = 0; activity[3] = 0; activity[6] = 0; activity[8] = 0; activity[20] = 0
-      trailRef.current = []; visualBall.reset(); detectionTimeRef.current = 0
+      trail.clear(); visualBall.reset(); detectionTimeRef.current = 0
       setDetectorStatus('Ball and hoop detection unavailable. Form tracking is still active.')
     }
     let detector: BasketballDetector | null = null
@@ -394,15 +399,26 @@ function App() {
     return () => {
       active = false; detector?.close()
       if (basketballRef.current === detector) basketballRef.current = null
-      rim.fill(0); ballState.fill(0); activity.fill(0); trailRef.current = []; visualBall.reset(); detectionTimeRef.current = 0
+      rim.fill(0); ballState.fill(0); activity.fill(0); trail.clear(); visualBall.reset(); detectionTimeRef.current = 0
     }
   }, [running])
 
   useEffect(() => {
     if (!running) return
-    let active = true, frame = 0, lastVideo = -1, lastFrame = 0, lastPose = 0, pendingPose = 0
+    let active = true, frame = 0, inferenceTimer = 0, lastVideo = -1, lastFrame = 0, lastPose = 0, pendingPose = 0
     const renderGate = new FrameGate(1000 / 60)
     const raw = rawRef.current, filtered = filteredRef.current, previous = previousRef.current, velocity = velocityRef.current
+    const canvas = canvasRef.current, ctx = canvas?.getContext('2d')
+    let canvasWidth = 0, canvasHeight = 0
+    const resizeCanvas = () => {
+      if (!canvas) return
+      const rect = canvas.getBoundingClientRect()
+      canvasWidth = rect.width; canvasHeight = rect.height
+    }
+    resizeCanvas()
+    const observer = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resizeCanvas) : null
+    if (canvas) observer?.observe(canvas)
+    if (!observer) window.addEventListener('resize', resizeCanvas)
     const fail = (error: Error) => {
       if (!active) return
       active = false
@@ -411,21 +427,30 @@ function App() {
       requestRef.current++; const saveError = finishSession(false); stopMedia(); setRunning(false); setLoading(false)
       setStatus(`Tracking failed. ${saveError ? `${saveError} ` : ''}Tap the center button to retry.`)
     }
+    const onPose = (landmarks: Parameters<PoseTracker['update']>[0], timestamp: number) => {
+      if (!active) return
+      trackerRef.current.update(landmarks, raw, filtered, timestamp)
+      if (!initializedRef.current) { filtered.set(raw); previous.set(raw); velocity.fill(0); initializedRef.current = true }
+      pendingPose = timestamp
+    }
+    const submitInference = () => {
+      inferenceTimer = 0
+      if (!active) return
+      const video = videoRef.current
+      if (!video || video.readyState < 2) return
+      const now = performance.now()
+      basketballRef.current?.submit(video, now)
+      if (detectorRef.current && video.currentTime !== lastVideo) {
+        lastVideo = video.currentTime
+        detectorRef.current.submit(video, now, onPose, fail)
+      }
+    }
     const tick = (now: number) => {
       if (!active) return
       const video = videoRef.current
-      if (video && video.readyState >= 2) basketballRef.current?.submit(video, now)
+      if (video && video.readyState >= 2 && !inferenceTimer) inferenceTimer = window.setTimeout(submitInference, 0)
       if (detectionTimeRef.current && now - detectionTimeRef.current > 2000) {
-        rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current[0] = 0; trailRef.current = []; visualBallRef.current.reset(); detectionTimeRef.current = 0
-      }
-      if (video && detectorRef.current && video.readyState >= 2 && video.currentTime !== lastVideo) {
-        lastVideo = video.currentTime
-        detectorRef.current.submit(video, now, (landmarks, timestamp) => {
-          if (!active) return
-          trackerRef.current.update(landmarks, raw, filtered, timestamp)
-          if (!initializedRef.current) { filtered.set(raw); previous.set(raw); velocity.fill(0); initializedRef.current = true }
-          pendingPose = timestamp
-        }, fail)
+        rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current[0] = 0; trailRef.current.clear(); visualBallRef.current.reset(); detectionTimeRef.current = 0
       }
       if (!active) return
       if (renderGate.ready(now) && video && video.readyState >= 2) {
@@ -475,16 +500,14 @@ function App() {
             }
           }
           if (now - poseTimeRef.current >= 500) bodyModeRef.current = 0
-          trailRef.current = trailRef.current.filter(point => now - point.time <= 1800)
-          if (ball) trailRef.current.push({ ...ball, time: now })
-          if (trailRef.current.length > 110) trailRef.current.shift()
-          const canvas = canvasRef.current
-          if (canvas) {
-            const rect = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1
-            const width = Math.round(rect.width * dpr), height = Math.round(rect.height * dpr)
+          const trail = trailRef.current
+          trail.expire(now)
+          if (ball) trail.add(ball.x, ball.y, now)
+          if (canvas && ctx) {
+            const dpr = window.devicePixelRatio || 1
+            const width = Math.round(canvasWidth * dpr), height = Math.round(canvasHeight * dpr)
             if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
-            const ctx = canvas.getContext('2d')
-            if (ctx) draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trailRef.current, ball, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now)
+            draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trail, ball, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now)
           }
         } catch (error) {
           fail(error instanceof Error ? error : new Error('Rendering failed.')); return
@@ -493,7 +516,11 @@ function App() {
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
-    return () => { active = false; cancelAnimationFrame(frame) }
+    return () => {
+      active = false; cancelAnimationFrame(frame); clearTimeout(inferenceTimer)
+      observer?.disconnect()
+      if (!observer) window.removeEventListener('resize', resizeCanvas)
+    }
   }, [running, finishSession, stopMedia])
 
   const openExport = () => {

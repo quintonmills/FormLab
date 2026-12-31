@@ -5,7 +5,8 @@ import { demoPose } from '../src/engine/demo.ts'
 import { advancePhase, smoothPose, solve } from '../src/engine/jsFallback.ts'
 import { PoseTracker } from '../src/engine/poseTracker.ts'
 import { fallbackContext } from '../src/engine/context.ts'
-import { FrameGate, VisualBall } from '../src/engine/rendering.ts'
+import { BallTrail, FrameGate, VisualBall } from '../src/engine/rendering.ts'
+import { createBloodEngine } from '../src/engine/wasm.ts'
 import { PoseDetector } from '../src/engine/poseDetector.ts'
 import { BasketballDetector } from '../src/engine/detector.ts'
 import { VisionFrame } from '../src/engine/visionFrame.ts'
@@ -26,15 +27,85 @@ test('visual ball smooths between observations and resets on loss or reacquisiti
   ball.observe({ x: .2, y: .3 }, 0)
   assert.ok(Math.abs(ball.update(0, 1 / 60, smoothPose).x - .2) < .00001)
   ball.observe({ x: .8, y: .6 }, 33)
-  const first = ball.update(33, 1 / 60, smoothPose)
+  const first = ball.update(33, 1 / 60, smoothPose).x
   const next = ball.update(50, 1 / 60, smoothPose)
-  assert.ok(first.x > .2 && first.x < .8)
-  assert.ok(next.x > first.x && next.x < .8)
+  assert.ok(first > .2 && first < .8)
+  assert.ok(next.x > first && next.x < .8)
+  assert.equal(next, ball.update(66, 1 / 60, smoothPose))
   assert.equal(ball.update(2034, 1 / 60, smoothPose), null)
   ball.observe({ x: .4, y: .5 }, 2100)
   assert.ok(Math.abs(ball.update(2100, 1 / 60, smoothPose).x - .4) < .00001)
   ball.observe(null, 2133)
   assert.equal(ball.update(2133, 1 / 60, smoothPose), null)
+})
+
+test('ball trail reuses bounded storage, expires points and preserves order', () => {
+  const trail = new BallTrail()
+  for (let i = 0; i < 111; i++) trail.add(i, i + 1, i * 10)
+  assert.equal(trail.length, 110)
+  assert.equal(trail.get(0).x, 1)
+  assert.equal(trail.get(109).x, 110)
+  const reused = trail.get(0)
+  trail.expire(1811)
+  assert.equal(trail.get(0).x, 2)
+  trail.add(111, 112, 1811)
+  assert.equal(trail.get(109), reused)
+  trail.clear()
+  assert.equal(trail.length, 0)
+})
+
+test('Blood bridge reuses all views and rebinds them on memory growth', async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const exports = instance.exports
+  let growDuringSmooth = false
+  const engine = createBloodEngine({
+    ...exports,
+    smooth_pose(...args) {
+      exports.smooth_pose(...args)
+      if (growDuringSmooth) { growDuringSmooth = false; exports.memory.grow(1) }
+    },
+  })
+  const raw = new Float32Array(132).fill(.5), output = new Float32Array(132)
+  const previous = new Float32Array(132), velocity = new Float32Array(132)
+  const expected = new Float32Array(132), expectedPrevious = new Float32Array(132), expectedVelocity = new Float32Array(132)
+  const state = new Float32Array(3), pose = new Float32Array(99), posePrevious = new Float32Array(99)
+  const form = new Float32Array(8), rim = new Float32Array(7), candidate = new Float32Array([.5, .4, .1, .03, .9])
+  const ballState = new Float32Array(6), ball = new Float32Array([.5, .3, .9]), activity = new Float32Array(21)
+  const OriginalFloat32Array = globalThis.Float32Array
+  let allocations = 0
+  globalThis.Float32Array = new Proxy(OriginalFloat32Array, {
+    construct(target, args) { allocations++; return Reflect.construct(target, args) },
+  })
+  try {
+    const step = () => {
+      smoothPose(raw, expected, expectedPrevious, expectedVelocity, 1 / 60)
+      engine.smooth(raw, output, previous, velocity, 1 / 60)
+      assert.ok(Math.abs(output[0] - expected[0]) < .00001)
+      engine.advance(state, 90, .016, 145, true)
+      assert.equal(engine.context.bodyMode(pose), 0)
+      assert.equal(engine.context.formFrame(pose, posePrevious, form, .033, 1), 0)
+      engine.context.trackRim(rim, candidate, .1)
+      engine.context.trackBall(ballState, rim, ball, .1)
+      engine.context.trackActivity(activity, pose, ball, false, .1, 1)
+    }
+    step(); step()
+    assert.equal(allocations, 0)
+    exports.memory.grow(1)
+    step()
+    assert.equal(allocations, 13)
+    assert.equal(state[0], 1)
+    assert.equal(rim[0], 1)
+    assert.ok(Math.abs(rim[3] - candidate[0]) < .00001)
+    step()
+    assert.equal(allocations, 13)
+    growDuringSmooth = true
+    step()
+    assert.equal(allocations, 26)
+    step()
+    assert.equal(allocations, 26)
+  } finally {
+    globalThis.Float32Array = OriginalFloat32Array
+  }
 })
 
 test('pose smoothing advances on render frames between vision observations', () => {
