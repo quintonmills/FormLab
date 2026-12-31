@@ -19,7 +19,7 @@ export class BasketballDetector {
   private ready = false
   private busy = false
   private closed = false
-  private lastFrame = 0
+  private lastFrame = -Infinity
   private readonly onError: (message: string) => void
 
   constructor(onFrame: (frame: DetectionFrame) => void, onError: (message: string) => void, onReady: () => void) {
@@ -35,7 +35,7 @@ export class BasketballDetector {
   }
 
   submit(video: HTMLVideoElement, timestamp: number) {
-    if (!this.ready || this.busy || timestamp - this.lastFrame < 100) return
+    if (!this.ready || this.busy || timestamp - this.lastFrame + .1 < 1000 / 30) return
     if (typeof createImageBitmap !== 'function') { this.ready = false; this.onError('This browser cannot capture frames for basketball detection.'); return }
     this.busy = true; this.lastFrame = timestamp
     createImageBitmap(video).then(bitmap => {

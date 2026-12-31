@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, Clapperboard, Download, Share2, Square, X } from 'lucide-react'
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
 import { RecordingHistory } from './components/RecordingHistory'
 import { SessionHistory } from './components/SessionHistory'
 import { fallbackContext } from './engine/context'
@@ -10,6 +9,8 @@ import type { DetectionFrame } from './engine/detector'
 import { JOINTS, STRIDE } from './engine/jsFallback'
 import type { Smoother } from './engine/jsFallback'
 import { PoseTracker } from './engine/poseTracker'
+import { PoseDetector } from './engine/poseDetector'
+import { FrameGate, VisualBall } from './engine/rendering'
 import { saveSession } from './engine/sessions'
 import type { SessionEntry } from './engine/sessions'
 import { createSmoother, smoothPose } from './engine/wasm'
@@ -21,7 +22,7 @@ type Pulse = { x: number; y: number; time: number }
 type ShotToast = { made: boolean; time: number }
 type WorkingStats = { shooting: boolean; dribble: boolean; scoreSum: number; scoreCount: number }
 
-function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: readonly BallPoint[], pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number) {
+function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: readonly BallPoint[], ball: { x: number; y: number } | null, pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number) {
   ctx.clearRect(0, 0, width, height)
   const imageWidth = Math.max(width, height * aspect), imageHeight = imageWidth / aspect
   const left = (width - imageWidth) / 2, top = (height - imageHeight) / 2
@@ -64,6 +65,11 @@ function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, 
       if (!index) ctx.moveTo(px, py); else ctx.lineTo(px, py)
     })
     ctx.stroke(); ctx.shadowBlur = 0
+  }
+  if (ball) {
+    ctx.fillStyle = '#d7ffc1'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 12
+    ctx.beginPath(); ctx.arc(left + ball.x * imageWidth, top + ball.y * imageHeight, line * 2, 0, Math.PI * 2); ctx.fill()
+    ctx.shadowBlur = 0
   }
   if (activity[0] === 2 && pulse && now - pulse.time < 600) {
     const age = (now - pulse.time) / 600
@@ -136,8 +142,8 @@ function App() {
   const sheetRef = useRef<HTMLElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const requestRef = useRef(0)
-  const detectorRef = useRef<PoseLandmarker | null>(null)
-  const detectorPromiseRef = useRef<Promise<PoseLandmarker> | null>(null)
+  const detectorRef = useRef<PoseDetector | null>(null)
+  const detectorPromiseRef = useRef<Promise<PoseDetector> | null>(null)
   const basketballRef = useRef<BasketballDetector | null>(null)
   const smootherRef = useRef<Smoother>(smoothPose)
   const contextRef = useRef<ContextEngine>(fallbackContext)
@@ -154,6 +160,7 @@ function App() {
   const rimCandidateRef = useRef(new Float32Array(5))
   const ballRef = useRef(new Float32Array(6))
   const ballCandidateRef = useRef(new Float32Array(3))
+  const visualBallRef = useRef(new VisualBall())
   const activityRef = useRef(new Float32Array(21))
   const bodyModeRef = useRef<BodyMode>(0)
   const formScoreRef = useRef<number | null>(null)
@@ -235,11 +242,9 @@ function App() {
   const loadDetector = useCallback(async () => {
     if (detectorRef.current) return detectorRef.current
     if (!detectorPromiseRef.current) detectorPromiseRef.current = (async () => {
-      const files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm')
-      return PoseLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task' },
-        runningMode: 'VIDEO', numPoses: 1,
-      })
+      const detector = new PoseDetector()
+      await detector.initialize()
+      return detector
     })()
     const pending = detectorPromiseRef.current
     try {
@@ -257,7 +262,7 @@ function App() {
     const request = ++requestRef.current
     stopMedia(); trackerRef.current.reset(); initializedRef.current = false
     poseRef.current.fill(0); previousPoseRef.current.fill(0); poseTimeRef.current = 0
-    rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current.fill(0); trailRef.current = []
+    rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current.fill(0); trailRef.current = []; visualBallRef.current.reset()
     setRunning(false); setLoading(true); setStatus('')
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access requires HTTPS or localhost.')
@@ -300,7 +305,7 @@ function App() {
     if (sessionRef.current) return
     try {
       const entry: SessionEntry = { id: crypto.randomUUID(), date: Date.now(), drillType: 'unknown', made: 0, attempted: 0, dribbles: 0, maxDpm: 0, formScore: null }
-      activityRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; pulseRef.current = null; shotToastRef.current = null
+      activityRef.current.fill(0); ballRef.current.fill(0); trailRef.current = []; visualBallRef.current.reset(); pulseRef.current = null; shotToastRef.current = null
       workingRef.current = { shooting: false, dribble: false, scoreSum: 0, scoreCount: 0 }
       startedRef.current = performance.now(); lastVoiceRef.current = -5000
       sessionRef.current = entry; setSessionActive(true); setStatus(''); setSaveMessage('')
@@ -314,7 +319,7 @@ function App() {
   useEffect(() => {
     if (!running) return
     let active = true, lastTimestamp = 0, slow = false
-    const rim = rimRef.current, ballState = ballRef.current, activity = activityRef.current
+    const rim = rimRef.current, ballState = ballRef.current, activity = activityRef.current, visualBall = visualBallRef.current
     const say = (text: string) => {
       if (!voiceRef.current || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined' || performance.now() - lastVoiceRef.current < 5000) return
       lastVoiceRef.current = performance.now()
@@ -342,13 +347,11 @@ function App() {
         const engine = contextRef.current, locked = engine.trackRim(rim, candidate, dt)
         const entry = sessionRef.current
         if (entry && frame.timestamp < startedRef.current) return
+        visualBall.observe(frame.ball, frame.timestamp)
         const pose = performance.now() - poseTimeRef.current < 500 ? poseRef.current : emptyPoseRef.current
         const video = videoRef.current
         const aspect = video?.videoHeight ? video.videoWidth / video.videoHeight : 1
         const event = engine.trackActivity(activity, pose, ball, locked, dt, aspect)
-        if (frame.ball) {
-          trailRef.current = [...trailRef.current.filter(point => frame.timestamp - point.time <= 1800), { x: frame.ball.x, y: frame.ball.y, time: frame.timestamp }].slice(-20)
-        } else trailRef.current = trailRef.current.filter(point => frame.timestamp - point.time <= 1000)
         if (event % 2 === 1) {
           pulseRef.current = { x: activity[17], y: activity[18], time: performance.now() }
           if (entry) {
@@ -382,7 +385,7 @@ function App() {
       console.error('Basketball detection unavailable:', message)
       rim.fill(0); ballState.fill(0)
       activity[0] = 0; activity[3] = 0; activity[6] = 0; activity[8] = 0; activity[20] = 0
-      trailRef.current = []; detectionTimeRef.current = 0
+      trailRef.current = []; visualBall.reset(); detectionTimeRef.current = 0
       setDetectorStatus('Ball and hoop detection unavailable. Form tracking is still active.')
     }
     let detector: BasketballDetector | null = null
@@ -391,75 +394,106 @@ function App() {
     return () => {
       active = false; detector?.close()
       if (basketballRef.current === detector) basketballRef.current = null
-      rim.fill(0); ballState.fill(0); activity.fill(0); trailRef.current = []; detectionTimeRef.current = 0
+      rim.fill(0); ballState.fill(0); activity.fill(0); trailRef.current = []; visualBall.reset(); detectionTimeRef.current = 0
     }
   }, [running])
 
   useEffect(() => {
     if (!running) return
-    let frame = 0, lastVideo = -1, lastFrame = 0
+    let active = true, frame = 0, lastVideo = -1, lastFrame = 0, lastPose = 0, pendingPose = 0
+    const renderGate = new FrameGate(1000 / 60)
     const raw = rawRef.current, filtered = filteredRef.current, previous = previousRef.current, velocity = velocityRef.current
+    const fail = (error: Error) => {
+      if (!active) return
+      active = false
+      console.error('Pose tracking failed:', error)
+      detectorRef.current?.close(); detectorRef.current = null; detectorPromiseRef.current = null
+      requestRef.current++; const saveError = finishSession(false); stopMedia(); setRunning(false); setLoading(false)
+      setStatus(`Tracking failed. ${saveError ? `${saveError} ` : ''}Tap the center button to retry.`)
+    }
     const tick = (now: number) => {
+      if (!active) return
       const video = videoRef.current
       if (video && video.readyState >= 2) basketballRef.current?.submit(video, now)
       if (detectionTimeRef.current && now - detectionTimeRef.current > 2000) {
-        rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current[0] = 0; trailRef.current = []; detectionTimeRef.current = 0
+        rimRef.current.fill(0); ballRef.current.fill(0); activityRef.current[0] = 0; trailRef.current = []; visualBallRef.current.reset(); detectionTimeRef.current = 0
       }
       if (video && detectorRef.current && video.readyState >= 2 && video.currentTime !== lastVideo) {
         lastVideo = video.currentTime
-        try {
-          trackerRef.current.update(detectorRef.current.detectForVideo(video, now).landmarks[0], raw, filtered, now)
+        detectorRef.current.submit(video, now, (landmarks, timestamp) => {
+          if (!active) return
+          trackerRef.current.update(landmarks, raw, filtered, timestamp)
           if (!initializedRef.current) { filtered.set(raw); previous.set(raw); velocity.fill(0); initializedRef.current = true }
-          const dt = lastFrame ? Math.max(1 / 120, Math.min(.1, (now - lastFrame) / 1000)) : 1 / 60
-          lastFrame = now
-          try { smootherRef.current(raw, filtered, previous, velocity, dt) }
-          catch (error) { console.error('Blood smoothing failed; using JavaScript:', error); smootherRef.current = smoothPose; smoothPose(raw, filtered, previous, velocity, dt) }
-          for (let i = 0; i < JOINTS; i++) filtered[i * STRIDE + 3] = raw[i * STRIDE + 3]
-          const aspect = video.videoHeight ? video.videoWidth / video.videoHeight : 1
-          const pose = poseRef.current, previousPose = previousPoseRef.current, output = formOutputRef.current
-          for (let i = 0; i < JOINTS; i++) {
-            pose[i * 3] = filtered[i * STRIDE]; pose[i * 3 + 1] = filtered[i * STRIDE + 1]
-            pose[i * 3 + 2] = trackerRef.current.confidence[i]
-          }
-          poseTimeRef.current = now
-          let formMode: BodyMode
+          pendingPose = timestamp
+        }, fail)
+      }
+      if (!active) return
+      if (renderGate.ready(now) && video && video.readyState >= 2) {
+        const dt = lastFrame ? Math.max(1 / 120, Math.min(.1, (now - lastFrame) / 1000)) : 1 / 60
+        lastFrame = now
+        try {
+          let ball: { x: number; y: number } | null
           try {
-            bodyModeRef.current = contextRef.current.bodyMode(pose)
-            formMode = contextRef.current.formFrame(pose, previousPose, output, dt, aspect)
+            if (initializedRef.current) smootherRef.current(raw, filtered, previous, velocity, dt)
+            ball = visualBallRef.current.update(now, dt, smootherRef.current)
           } catch (error) {
-            console.error('Blood form solver failed; using JavaScript:', error)
-            contextRef.current = fallbackContext
-            bodyModeRef.current = fallbackContext.bodyMode(pose)
-            formMode = fallbackContext.formFrame(pose, previousPose, output, dt, aspect)
+            if (smootherRef.current === smoothPose) throw error
+            console.error('Blood smoothing failed; using JavaScript:', error)
+            smootherRef.current = smoothPose
+            if (initializedRef.current) smoothPose(raw, filtered, previous, velocity, dt)
+            ball = visualBallRef.current.update(now, dt, smoothPose)
           }
-          previousPose.set(pose)
-          formScoreRef.current = formMode ? Math.round(output[0]) : null
+          for (let i = 0; i < JOINTS; i++) filtered[i * STRIDE + 3] = now - poseTimeRef.current < 500 || pendingPose ? raw[i * STRIDE + 3] : 0
+          const aspect = video.videoHeight ? video.videoWidth / video.videoHeight : 1
           const entry = sessionRef.current, activity = activityRef.current
-          const score = activity[0] === 2 ? activity[15] >= 0 ? activity[15] : null : formScoreRef.current
-          if (entry && score !== null) {
-            const working = workingRef.current
-            working.scoreSum += score; working.scoreCount++
-            entry.formScore = Math.round(working.scoreSum / working.scoreCount)
+          if (pendingPose) {
+            const pose = poseRef.current, previousPose = previousPoseRef.current, output = formOutputRef.current
+            for (let i = 0; i < JOINTS; i++) {
+              pose[i * 3] = filtered[i * STRIDE]; pose[i * 3 + 1] = filtered[i * STRIDE + 1]
+              pose[i * 3 + 2] = trackerRef.current.confidence[i]
+            }
+            poseTimeRef.current = pendingPose
+            const poseDt = lastPose ? Math.max(.001, Math.min(.5, (pendingPose - lastPose) / 1000)) : 1 / 30
+            lastPose = pendingPose; pendingPose = 0
+            let formMode: BodyMode
+            try {
+              bodyModeRef.current = contextRef.current.bodyMode(pose)
+              formMode = contextRef.current.formFrame(pose, previousPose, output, poseDt, aspect)
+            } catch (error) {
+              console.error('Blood form solver failed; using JavaScript:', error)
+              contextRef.current = fallbackContext
+              bodyModeRef.current = fallbackContext.bodyMode(pose)
+              formMode = fallbackContext.formFrame(pose, previousPose, output, poseDt, aspect)
+            }
+            previousPose.set(pose)
+            formScoreRef.current = formMode ? Math.round(output[0]) : null
+            const score = activity[0] === 2 ? activity[15] >= 0 ? activity[15] : null : formScoreRef.current
+            if (entry && lastPose >= startedRef.current && score !== null) {
+              const working = workingRef.current
+              working.scoreSum += score; working.scoreCount++
+              entry.formScore = Math.round(working.scoreSum / working.scoreCount)
+            }
           }
+          if (now - poseTimeRef.current >= 500) bodyModeRef.current = 0
+          trailRef.current = trailRef.current.filter(point => now - point.time <= 1800)
+          if (ball) trailRef.current.push({ ...ball, time: now })
+          if (trailRef.current.length > 110) trailRef.current.shift()
           const canvas = canvasRef.current
           if (canvas) {
             const rect = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2)
             const width = Math.round(rect.width * dpr), height = Math.round(rect.height * dpr)
             if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
             const ctx = canvas.getContext('2d')
-            if (ctx) draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trailRef.current, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now)
+            if (ctx) draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trailRef.current, ball, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now)
           }
         } catch (error) {
-          console.error('Pose tracking failed:', error)
-          requestRef.current++; const saveError = finishSession(false); stopMedia(); setRunning(false); setLoading(false)
-          setStatus(`Tracking failed. ${saveError ? `${saveError} ` : ''}Tap the center button to retry.`)
-          return
+          fail(error instanceof Error ? error : new Error('Rendering failed.')); return
         }
       }
       frame = requestAnimationFrame(tick)
     }
     frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
+    return () => { active = false; cancelAnimationFrame(frame) }
   }, [running, finishSession, stopMedia])
 
   const openExport = () => {
