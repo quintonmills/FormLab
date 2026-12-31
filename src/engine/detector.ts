@@ -1,3 +1,5 @@
+import { VisionFrame } from './visionFrame.ts'
+
 export interface DetectionBox {
   x: number
   y: number
@@ -16,6 +18,7 @@ type WorkerMessage = { type: 'ready' } | { type: 'result'; frame: DetectionFrame
 
 export class BasketballDetector {
   private readonly worker: Worker
+  private readonly frame = new VisionFrame()
   private ready = false
   private busy = false
   private closed = false
@@ -38,7 +41,15 @@ export class BasketballDetector {
     if (!this.ready || this.busy || timestamp - this.lastFrame + .1 < 1000 / 30) return
     if (typeof createImageBitmap !== 'function') { this.ready = false; this.onError('This browser cannot capture frames for basketball detection.'); return }
     this.busy = true; this.lastFrame = timestamp
-    createImageBitmap(video).then(bitmap => {
+    let frame: HTMLCanvasElement
+    try { frame = this.frame.capture(video) }
+    catch (error) {
+      this.busy = false; this.ready = false
+      console.error('Unable to resize detector frame:', error)
+      this.onError('Unable to resize frames for basketball detection.')
+      return
+    }
+    createImageBitmap(frame).then(bitmap => {
       if (this.closed) { bitmap.close(); return }
       this.worker.postMessage({ type: 'frame', timestamp, bitmap }, [bitmap])
     }).catch(error => {

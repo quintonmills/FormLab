@@ -1,11 +1,13 @@
 import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
 import type { Landmark } from './poseTracker'
+import { VisionFrame } from './visionFrame.ts'
 
 type Message = { type: 'ready' } | { type: 'result'; timestamp: number; landmarks: Landmark[] | undefined } | { type: 'error'; message: string }
 
 export class PoseDetector {
   private worker: Worker | null = null
   private detector: PoseLandmarker | null = null
+  private readonly frame = new VisionFrame()
   private busy = false
   private closed = false
   private lastFrame = -Infinity
@@ -60,12 +62,19 @@ export class PoseDetector {
     this.lastFrame = timestamp
     this.onResult = onResult; this.onError = onError
     if (this.detector) {
-      try { onResult(this.detector.detectForVideo(video, timestamp).landmarks[0], timestamp) }
+      try { onResult(this.detector.detectForVideo(this.frame.capture(video), timestamp).landmarks[0], timestamp) }
       catch (error) { onError(error instanceof Error ? error : new Error('Pose detection failed.')) }
       return
     }
     this.busy = true
-    createImageBitmap(video).then(bitmap => {
+    let frame: HTMLCanvasElement
+    try { frame = this.frame.capture(video) }
+    catch (error) {
+      this.busy = false
+      onError(error instanceof Error ? error : new Error('Unable to resize pose frame.'))
+      return
+    }
+    createImageBitmap(frame).then(bitmap => {
       if (this.closed || !this.worker) { bitmap.close(); return }
       this.worker.postMessage({ type: 'frame', timestamp, bitmap }, [bitmap])
     }).catch(error => {

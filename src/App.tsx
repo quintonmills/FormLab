@@ -480,7 +480,7 @@ function App() {
           if (trailRef.current.length > 110) trailRef.current.shift()
           const canvas = canvasRef.current
           if (canvas) {
-            const rect = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2)
+            const rect = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1
             const width = Math.round(rect.width * dpr), height = Math.round(rect.height * dpr)
             if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
             const ctx = canvas.getContext('2d')

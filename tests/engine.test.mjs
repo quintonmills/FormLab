@@ -8,6 +8,7 @@ import { fallbackContext } from '../src/engine/context.ts'
 import { FrameGate, VisualBall } from '../src/engine/rendering.ts'
 import { PoseDetector } from '../src/engine/poseDetector.ts'
 import { BasketballDetector } from '../src/engine/detector.ts'
+import { VisionFrame } from '../src/engine/visionFrame.ts'
 
 test('render gate targets 60 fps across refresh rates and recovers after a pause', () => {
   for (const refresh of [30, 60, 120, 144]) {
@@ -51,7 +52,28 @@ test('pose smoothing advances on render frames between vision observations', () 
   assert.equal(raw[3], 0)
 })
 
-test('vision workers throttle submissions and never queue inference', async t => {
+test('vision frames preserve aspect ratio, avoid upscaling and reuse their canvas', t => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const calls = []
+  const canvas = { width: 300, height: 150, getContext: () => ({ drawImage: (...args) => calls.push(args) }) }
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => canvas } })
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument)
+    else delete globalThis.document
+  })
+  const source = new VisionFrame()
+  for (const [videoWidth, videoHeight, width, height] of [
+    [1920, 1080, 384, 216], [1080, 1920, 384, 683], [320, 240, 320, 240],
+  ]) {
+    const video = { videoWidth, videoHeight }
+    assert.equal(source.capture(video), canvas)
+    assert.deepEqual([canvas.width, canvas.height], [width, height])
+    assert.deepEqual(calls.at(-1), [video, 0, 0, width, height])
+  }
+  assert.throws(() => source.capture({ videoWidth: 0, videoHeight: 0 }), /dimensions/)
+})
+
+test('vision workers receive downscaled frames, throttle submissions and never queue inference', async t => {
   const workers = []
   class MockWorker {
     messages = []
@@ -65,50 +87,70 @@ test('vision workers throttle submissions and never queue inference', async t =>
   }
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const sizes = []
   Object.defineProperty(globalThis, 'Worker', { configurable: true, value: MockWorker })
-  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async () => ({ close() {} }) })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage() {} }) }) } })
+  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: async canvas => {
+    sizes.push([canvas.width, canvas.height])
+    return { close() {} }
+  } })
   t.after(() => {
     if (originalWorker) Object.defineProperty(globalThis, 'Worker', originalWorker)
     else delete globalThis.Worker
     if (originalBitmap) Object.defineProperty(globalThis, 'createImageBitmap', originalBitmap)
     else delete globalThis.createImageBitmap
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument)
+    else delete globalThis.document
   })
+  const video = { videoWidth: 1920, videoHeight: 1080 }
   const pose = new PoseDetector()
   await pose.initialize()
   const frames = []
   const onError = error => { throw error }
-  pose.submit({}, 0, (landmarks, timestamp) => frames.push(timestamp), onError)
-  pose.submit({}, 34, () => {}, onError)
+  pose.submit(video, 0, (landmarks, timestamp) => frames.push(timestamp), onError)
+  pose.submit(video, 34, () => {}, onError)
   await Promise.resolve()
   assert.equal(workers[0].messages.filter(message => message.type === 'frame').length, 1)
   workers[0].result({ type: 'result', timestamp: 0, landmarks: [] })
-  pose.submit({}, 16, () => {}, onError)
-  pose.submit({}, 33.3, (landmarks, timestamp) => frames.push(timestamp), onError)
+  pose.submit(video, 16, () => {}, onError)
+  pose.submit(video, 33.3, (landmarks, timestamp) => frames.push(timestamp), onError)
   await Promise.resolve()
   assert.equal(workers[0].messages.filter(message => message.type === 'frame').length, 2)
   workers[0].result({ type: 'result', timestamp: 33.3, landmarks: [] })
   assert.deepEqual(frames, [0, 33.3])
   pose.close()
 
+  const fallbackPose = new PoseDetector()
+  let fallbackSize
+  fallbackPose.detector = {
+    detectForVideo(frame) { fallbackSize = [frame.width, frame.height]; return { landmarks: [[]] } },
+    close() {},
+  }
+  fallbackPose.submit(video, 0, () => {}, onError)
+  assert.deepEqual(fallbackSize, [384, 216])
+  fallbackPose.close()
+
   const failedPose = new PoseDetector()
   await failedPose.initialize()
   workers[1].result({ type: 'error', message: 'worker stopped' })
   let failure
-  failedPose.submit({}, 0, () => {}, error => { failure = error })
+  failedPose.submit(video, 0, () => {}, error => { failure = error })
   assert.equal(failure.message, 'worker stopped')
   failedPose.close()
 
   const basketball = new BasketballDetector(() => {}, onError, () => {})
   await Promise.resolve()
-  basketball.submit({}, 0)
-  basketball.submit({}, 34)
+  basketball.submit(video, 0)
+  basketball.submit(video, 34)
   await Promise.resolve()
   assert.equal(workers[2].messages.filter(message => message.type === 'frame').length, 1)
   workers[2].result({ type: 'result', frame: { timestamp: 0, ball: null, rim: null } })
-  basketball.submit({}, 16)
-  basketball.submit({}, 33.3)
+  basketball.submit(video, 16)
+  basketball.submit(video, 33.3)
   await Promise.resolve()
   assert.equal(workers[2].messages.filter(message => message.type === 'frame').length, 2)
+  assert.deepEqual(sizes, [[384, 216], [384, 216], [384, 216], [384, 216]])
   basketball.close()
 })
 
