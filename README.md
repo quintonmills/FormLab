@@ -2,7 +2,7 @@
 
 **Your movement, decoded.** Real-time 60fps AI Sports Biomechanics & Workout Form Analyzer powered by the **Blood** programming language (compiled to WebAssembly), **React**, **TypeScript**, and **Vite**.
 
-🔗 **Live Demo:** [https://pages.dev](https://pages.dev)
+🔗 **Live Demo:** https://5ca796da.formlab-28b.pages.dev
 
 ---
 
