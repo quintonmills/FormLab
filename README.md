@@ -1,6 +1,6 @@
 # FormLab
 
-**Your movement, decoded.** Real-time 60fps AI Sports Biomechanics & Workout Form Analyzer powered by the **Blood** programming language (compiled to WebAssembly), **React**, **TypeScript**, and **Vite**.
+**Your movement, decoded.** An experimental browser-based movement analyzer powered by **Blood** (compiled to WebAssembly), React, TypeScript, and Vite.
 
 🔗 **Live Demo:** https://5ca796da.formlab-28b.pages.dev
 
@@ -8,14 +8,13 @@
 
 ## Overview
 
-FormLab turns any smartphone or laptop camera into a zero-latency personal biomechanics coach—running 100% locally in the browser with **zero cloud video uploads** and **zero garbage-collection stutters**.
+The camera opens after permission is granted; tap the center button to start or stop a session. The left button opens saved session statistics and previously saved videos. The right button exports a PNG score card. New sessions save only numeric statistics in localStorage; they do not record or persist video. Previously saved videos remain accessible in the Records sheet. Clearing site data or browser storage eviction can remove saved data.
 
-- **Blood + WebAssembly Kinematic Engine (`biomechanics.wasm`):** Processes pose keypoints at 60fps in shared linear memory (`Float32Array`), running real-time One-Euro/Kalman smoothing filters, joint-angle calculations, and Pro Blueprint comparison scoring.
-- **Mobile-First 3-Tab Camera HUD:**
-  - **Train:** Full-screen camera view with a 60fps neon skeletal outline, live release-arc trajectory, hands-free rep/shot detection, and voice feedback.
-  - **Film:** Auto-clipped workout replays with toggleable biomechanical overlays, side-by-side Pro Ghost comparisons, and 1-tap social sharing.
-  - **Stats:** Local session tracking (`IndexedDB` / `localStorage`) for Form Score consistency and personal bests—no account required.
-- **Zero-Server Unit Economics:** All frame smoothing, physics math, and canvas compositing execute client-side directly on the user's device.
+The pose overlay adapts to visible upper or full-body joints. A ball/rim detector supplies experimental shot and dribble estimates to the Blood engine, with a JavaScript fallback. A detected hoop takes priority over dribble mode; otherwise, repeated observed bounces below the hips can select dribble mode. The score, make/miss guesses, ball trajectory, crossover, stance, speed and DPM are screen-space heuristics, not validated measurements. Voice cues are available when supported and can be toggled in the score-card sheet.
+
+**Accuracy and speed limitations:** The detector can miss small, fast, occluded or outdoor balls and hoops. In a limited desktop test it took about 0.9 seconds per frame and detected both ball and rim in only one of 13 sample frames. Dribble detection discards long sampling gaps instead of inventing bounces, so a slow device may register no dribbles. Make/miss results and all scores can be wrong; 60 fps and counting every dribble are not guaranteed. This is not a medical or professional biomechanics tool. The Blood kernel uses preallocated buffers, but browser inference, rendering and data transfers are not zero-copy or allocation-free.
+
+Video frames are processed locally and are not uploaded by FormLab. MediaPipe assets are downloaded from jsDelivr and Google, the basketball detector model from Hugging Face, and fonts from Google Fonts. The [basketball detector](https://huggingface.co/subi2288/basketball-dfine-s-640-onnx) is Apache-2.0 and credits the CC-BY-4.0 [Evren indoor basketball dataset](https://huggingface.co/datasets/kenantabak/evren-basketball-court-5class-detection-tr); its indoor training may limit outdoor performance.
 
 ---
 
@@ -23,7 +22,7 @@ FormLab turns any smartphone or laptop camera into a zero-latency personal biome
 
 - **Core Compute Engine:** [Blood](https://github.com) (`wasm32-unknown-unknown`)
 - **Frontend & UI:** React, TypeScript, Vite, HTML5 `<canvas>`
-- **UI Primitives:** [SerumUI](https://pages.dev)
+- **UI:** Independently implemented React components inspired by SerumUI
 - **Hosting:** Cloudflare Pages
 
 ---
@@ -37,9 +36,9 @@ FormLab/
 │   └── build-wasm.mjs      # Compiles Blood source to WebAssembly
 ├── src/
 │   ├── blood/              # Blood biomechanics & smoothing engine (.blood)
-│   ├── components/         # Camera HUD, Canvas overlay, Film & Stats views
-│   ├── engine/             # Shared Wasm memory bridge & JS fallback benchmark
-│   └── App.tsx             # Main 3-tab mobile application shell
+│   ├── components/         # Session history and previously saved videos
+│   ├── engine/             # Wasm bridge, JavaScript fallback and browser tracking
+│   └── App.tsx             # Camera HUD and session controls
 └── package.json
 ```
 
@@ -49,8 +48,9 @@ FormLab/
 
 ### Prerequisites
 
-- **Node.js** (v18+)
+- **Node.js** (a version supported by the installed Vite release)
 - **Blood CLI** (`blood` toolchain installed and available in your `PATH`)
+- A wasm-capable Clang and `wasm-ld`; camera access requires HTTPS or localhost.
 
 ### Local Development
 

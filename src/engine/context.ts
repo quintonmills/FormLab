@@ -4,6 +4,7 @@ export interface ContextEngine {
   formFrame(pose: Float32Array, previous: Float32Array, output: Float32Array, dt: number, aspect: number): BodyMode
   trackRim(state: Float32Array, candidate: Float32Array, dt: number): boolean
   trackBall(state: Float32Array, rim: Float32Array, ball: Float32Array, dt: number): number
+  trackActivity(state: Float32Array, pose: Float32Array, ball: Float32Array, hoop: boolean, dt: number, aspect: number): number
 }
 
 function angleDegrees(y: number, x: number) {
@@ -95,5 +96,68 @@ export const fallbackContext: ContextEngine = {
     }
     state[0] = ball[0]; state[1] = ball[1]
     return 0
+  },
+  trackActivity(state, pose, ball, hoop, dt, aspect) {
+    if (state.length < 21 || pose.length < 99 || ball.length < 3 || dt <= 0 || aspect <= 0) return 0
+    state[4] += dt
+    state[15] = -1
+    const shoulders = pose[11 * 3 + 2] >= .5 && pose[12 * 3 + 2] >= .5
+    const hips = pose[23 * 3 + 2] >= .5 && pose[24 * 3 + 2] >= .5
+    const ankles = pose[27 * 3 + 2] >= .5 && pose[28 * 3 + 2] >= .5
+    if (shoulders && hips && ankles) {
+      const hipX = (pose[23 * 3] + pose[24 * 3]) * .5
+      const hipY = (pose[23 * 3 + 1] + pose[24 * 3 + 1]) * .5
+      const shoulderY = (pose[11 * 3 + 1] + pose[12 * 3 + 1]) * .5
+      const ankleY = (pose[27 * 3 + 1] + pose[28 * 3 + 1]) * .5
+      const shoulderWidth = Math.abs(pose[11 * 3] - pose[12 * 3]) * aspect
+      if (shoulderWidth > .01 && ankleY - shoulderY > .05) {
+        const speed = state[11] > 0 && dt <= .5 ? Math.abs(hipX - state[10]) * aspect / dt : 0
+        const stance = Math.abs(pose[27 * 3] - pose[28 * 3]) * aspect / shoulderWidth
+        const drop = (hipY - shoulderY) / (ankleY - shoulderY)
+        state[12] = speed; state[13] = stance; state[14] = drop
+        state[15] = 30 + Math.min(stance, 2) * 15 + Math.max(0, Math.min(drop, 1)) * 25 + Math.min(speed, 1) * 15
+        state[10] = hipX; state[11] = 1
+      } else state[11] = 0
+    } else state[11] = 0
+    const validBall = ball[2] >= Math.fround(.4)
+    const highBall = validBall && shoulders && ball[1] < (pose[11 * 3 + 1] + pose[12 * 3 + 1]) * .5
+    if (hoop || highBall) {
+      state[0] = 1; state[3] = 0; state[8] = 0; state[20] = 0; state[6] = 0
+      return 0
+    }
+    if (!validBall || !hips || dt > .5 || ball[1] <= (pose[23 * 3 + 1] + pose[24 * 3 + 1]) * .5) {
+      state[0] = 0; state[3] = 0; state[8] = 0; state[20] = 0; state[6] = 0
+      return 0
+    }
+    let event = 0
+    if (state[3] > 0) {
+      const velocity = (ball[1] - state[1]) / dt
+      if (velocity < -.05 && state[2] > .05 && state[4] >= Math.fround(.18)) {
+        state[5]++
+        if (state[20] > 0 && state[4] <= 2) {
+          state[6] = 60 / state[4]
+          if (state[6] > state[7]) state[7] = state[6]
+          state[20]++
+        } else { state[6] = 0; state[20] = 1 }
+        state[4] = 0; state[17] = ball[0]; state[18] = state[1]
+        event = 1
+      }
+      if (Math.abs(velocity) > .05) state[2] = velocity
+    }
+    state[1] = ball[1]; state[3] = 1
+    if (state[4] > 2) { state[20] = 0; state[6] = 0 }
+    state[0] = state[20] >= 2 ? 2 : 0
+    if (state[0] === 2 && pose[15 * 3 + 2] >= .5 && pose[16 * 3 + 2] >= .5) {
+      const mid = (pose[23 * 3] + pose[24 * 3]) * .5
+      const left = Math.min(pose[15 * 3], pose[16 * 3]), right = Math.max(pose[15 * 3], pose[16 * 3])
+      if (ball[0] >= left && ball[0] <= right) {
+        const side = ball[0] < mid - .015 ? -1 : ball[0] > mid + .015 ? 1 : 0
+        if (side !== 0) {
+          if (state[8] !== 0 && state[8] !== side) { state[9]++; event += 2 }
+          state[8] = side
+        }
+      }
+    }
+    return event
   },
 }

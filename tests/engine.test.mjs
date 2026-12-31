@@ -10,7 +10,7 @@ async function bloodContext() {
   const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
   const e = instance.exports
   e.__wasm_call_ctors?.()
-  const sizes = [99, 99, 8, 7, 5, 6, 3]
+  const sizes = [99, 99, 8, 7, 5, 6, 3, 21]
   const pointers = sizes.map(size => e.blood_alloc(size * 4, 16))
   const views = pointers.map((pointer, index) => new Float32Array(e.memory.buffer, pointer, sizes[index]))
   return {
@@ -30,6 +30,11 @@ async function bloodContext() {
       views[5].set(state); views[3].set(rim); views[6].set(ball)
       const result = e.track_ball(pointers[5], 6, pointers[3], 7, pointers[6], 3, dt)
       state.set(views[5]); return result
+    },
+    trackActivity(state, pose, ball, hoop, dt, aspect) {
+      views[7].set(state); views[0].set(pose); views[6].set(ball)
+      const result = e.track_activity(pointers[7], 21, pointers[0], 99, pointers[6], 3, hoop ? 1 : 0, dt, aspect)
+      state.set(views[7]); return result
     },
   }
 }
@@ -198,4 +203,40 @@ test('Blood and fallback guess a make or miss when a ball crosses a locked rim',
     }
     assert.ok(wasm[5] > 80)
   }
+})
+
+test('activity tracking counts observed bounces and crossovers, with hoop priority', async () => {
+  const blood = await bloodContext(), pose = new Float32Array(99)
+  for (const [i, x, y] of [[11,.4,.3],[12,.6,.3],[15,.35,.5],[16,.65,.5],[23,.45,.5],[24,.55,.5],[27,.35,.9],[28,.65,.9]]) {
+    pose[i * 3] = x; pose[i * 3 + 1] = y; pose[i * 3 + 2] = 1
+  }
+  const wasm = new Float32Array(21), js = new Float32Array(21)
+  const step = (x, y, confidence = 1, hoop = false, dt = .1) => {
+    const ball = new Float32Array([x, y, confidence])
+    const actual = blood.trackActivity(wasm, pose, ball, hoop, dt, 1)
+    assert.equal(fallbackContext.trackActivity(js, pose, ball, hoop, dt, 1), actual)
+    for (let i = 0; i < 21; i++) assert.ok(Math.abs(wasm[i] - js[i]) < .02, `state ${i}: ${wasm[i]} vs ${js[i]}`)
+    return actual
+  }
+  for (const y of [.6,.75,.85,.75,.65,.75,.85,.75]) step(.44, y)
+  assert.equal(wasm[0], 2)
+  assert.equal(wasm[5], 2)
+  assert.ok(Math.abs(wasm[6] - 150) < .1)
+  assert.ok(wasm[15] >= 0 && wasm[15] <= 100)
+  assert.equal(step(.56, .7), 2)
+  assert.equal(wasm[9], 1)
+  step(.5, .8, 1, true)
+  assert.equal(wasm[0], 1)
+  assert.equal(wasm[5], 2)
+  for (const y of [.6,.8,.9,.7,.6,.8,.9,.7]) step(.5, y, 1, true)
+  assert.equal(wasm[0], 1)
+  assert.equal(wasm[5], 2)
+  step(.5, .8, 1, false, .8)
+  assert.equal(wasm[0], 0)
+  step(.5, .7, 0)
+  assert.equal(wasm[5], 2)
+  pose[27 * 3 + 2] = 0
+  step(.5, .2)
+  assert.equal(wasm[0], 1)
+  assert.equal(wasm[15], -1)
 })

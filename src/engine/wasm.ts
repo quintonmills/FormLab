@@ -11,6 +11,7 @@ type BloodExports = WebAssembly.Exports & {
   form_frame: (pose: number, len: number, previous: number, previousLen: number, output: number, outputLen: number, dt: number, aspect: number) => number
   track_rim: (state: number, stateLen: number, candidate: number, candidateLen: number, dt: number) => number
   track_ball: (state: number, stateLen: number, rim: number, rimLen: number, ball: number, ballLen: number, dt: number) => number
+  track_activity: (state: number, stateLen: number, pose: number, poseLen: number, ball: number, ballLen: number, hoop: number, dt: number, aspect: number) => number
   __wasm_call_ctors?: () => void
 }
 
@@ -28,7 +29,7 @@ export async function createSmoother() {
   e.__wasm_call_ctors?.()
   const pointers = Array.from({ length: 4 }, () => e.blood_alloc(size * 4, 16) >>> 0)
   const statePointer = e.blood_alloc(3 * 4, 16) >>> 0
-  const contextSizes = [99, 99, 8, 7, 5, 6, 3]
+  const contextSizes = [99, 99, 8, 7, 5, 6, 3, 21]
   const contextPointers = contextSizes.map(length => e.blood_alloc(length * 4, 16) >>> 0)
   if (pointers.some(pointer => !pointer) || !statePointer || contextPointers.some(pointer => !pointer)) throw new Error('Blood memory allocation failed')
   let views = pointers.map(pointer => new Float32Array(e.memory.buffer, pointer, size))
@@ -70,6 +71,11 @@ export async function createSmoother() {
       ensureContext(); contextViews[5].set(state); contextViews[3].set(rim); contextViews[6].set(ball)
       const result = e.track_ball(contextPointers[5], 6, contextPointers[3], 7, contextPointers[6], 3, dt)
       state.set(contextViews[5]); return result
+    },
+    trackActivity(state, pose, ball, hoop, dt, aspect) {
+      ensureContext(); contextViews[7].set(state); contextViews[0].set(pose); contextViews[6].set(ball)
+      const result = e.track_activity(contextPointers[7], 21, contextPointers[0], 99, contextPointers[6], 3, hoop ? 1 : 0, dt, aspect)
+      state.set(contextViews[7]); return result
     },
   }
   return { smooth, advance, context }
