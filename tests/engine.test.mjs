@@ -5,11 +5,43 @@ import { demoPose } from '../src/engine/demo.ts'
 import { advancePhase, smoothPose, solve } from '../src/engine/jsFallback.ts'
 import { PoseTracker } from '../src/engine/poseTracker.ts'
 import { fallbackContext } from '../src/engine/context.ts'
-import { BallTrail, FrameGate, VisualBall } from '../src/engine/rendering.ts'
+import { BallTrail, drawSkeleton, FrameGate, VisualBall } from '../src/engine/rendering.ts'
 import { createBloodEngine } from '../src/engine/wasm.ts'
 import { PoseDetector } from '../src/engine/poseDetector.ts'
 import { BasketballDetector } from '../src/engine/detector.ts'
 import { VisionFrame } from '../src/engine/visionFrame.ts'
+
+test('skeleton segments share one path while respecting framing and visibility', () => {
+  const calls = []
+  const ctx = {
+    beginPath() { calls.push(['begin']) },
+    moveTo(x, y) { calls.push(['move', x, y]) },
+    lineTo(x, y) { calls.push(['line', x, y]) },
+    stroke() { calls.push(['stroke']) },
+  }
+  const pose = new Float32Array(132)
+  for (const i of [11, 12, 13, 15, 23, 25, 27, 31]) {
+    pose[i * 4] = i; pose[i * 4 + 1] = i * 2; pose[i * 4 + 3] = 1
+  }
+  drawSkeleton(ctx, pose, 1, 10, 20, 2, 3)
+  assert.deepEqual(calls, [
+    ['begin'],
+    ['move', 32, 86], ['line', 34, 92],
+    ['move', 32, 86], ['line', 36, 98],
+    ['move', 36, 98], ['line', 40, 110],
+    ['stroke'],
+  ])
+  calls.length = 0
+  drawSkeleton(ctx, pose, 2, 10, 20, 2, 3)
+  assert.equal(calls.filter(call => call[0] === 'begin').length, 1)
+  assert.equal(calls.filter(call => call[0] === 'stroke').length, 1)
+  assert.equal(calls.filter(call => call[0] === 'line').length, 7)
+  assert.deepEqual(calls.slice(-3), [['move', 64, 182], ['line', 72, 206], ['stroke']])
+  calls.length = 0
+  pose.fill(0)
+  drawSkeleton(ctx, pose, 2, 10, 20, 2, 3)
+  assert.deepEqual(calls, [['begin'], ['stroke']])
+})
 
 test('render gate targets 60 fps across refresh rates and recovers after a pause', () => {
   for (const refresh of [30, 60, 120, 144]) {

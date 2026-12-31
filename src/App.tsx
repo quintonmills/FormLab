@@ -10,13 +10,12 @@ import { JOINTS, STRIDE } from './engine/jsFallback'
 import type { Smoother } from './engine/jsFallback'
 import { PoseTracker } from './engine/poseTracker'
 import { PoseDetector } from './engine/poseDetector'
-import { BallTrail, FrameGate, VisualBall } from './engine/rendering'
+import { BallTrail, drawSkeleton, FrameGate, VisualBall } from './engine/rendering'
 import { saveSession } from './engine/sessions'
 import type { SessionEntry } from './engine/sessions'
 import { createSmoother, smoothPose } from './engine/wasm'
 import './App.css'
 
-const EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]]
 const DRAW_JOINTS = [11,12,13,14,15,16,23,24,25,26,27,28]
 type Pulse = { x: number; y: number; time: number }
 type ShotToast = { made: boolean; time: number }
@@ -33,12 +32,7 @@ function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, 
   const line = Math.max(2, width / 260)
   ctx.lineWidth = line; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
   ctx.strokeStyle = '#a8ff76'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 12
-  for (let i = 0; i < EDGES.length; i++) {
-    const a = EDGES[i][0], b = EDGES[i][1]
-    if (bodyMode !== 2 && (a > 16 || b > 16)) continue
-    if (!seen(pose, a) || !seen(pose, b)) continue
-    ctx.beginPath(); ctx.moveTo(poseX(pose, a, left, imageWidth), poseY(pose, a, top, imageHeight)); ctx.lineTo(poseX(pose, b, left, imageWidth), poseY(pose, b, top, imageHeight)); ctx.stroke()
-  }
+  drawSkeleton(ctx, pose, bodyMode, left, top, imageWidth, imageHeight)
   ctx.shadowBlur = 0
   for (let j = 0; j < DRAW_JOINTS.length; j++) {
     const i = DRAW_JOINTS[j]

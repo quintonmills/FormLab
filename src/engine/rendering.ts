@@ -1,5 +1,20 @@
 import { JOINTS, STRIDE } from './jsFallback.ts'
 import type { Smoother } from './jsFallback.ts'
+import type { BodyMode } from './context.ts'
+
+const EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,31],[28,32]]
+
+export function drawSkeleton(ctx: CanvasRenderingContext2D, pose: Float32Array, bodyMode: BodyMode, left: number, top: number, width: number, height: number) {
+  ctx.beginPath()
+  for (let i = 0; i < EDGES.length; i++) {
+    const a = EDGES[i][0], b = EDGES[i][1]
+    if (bodyMode !== 2 && (a > 16 || b > 16)) continue
+    if (!(pose[a * STRIDE + 3] >= .35) || !(pose[b * STRIDE + 3] >= .35)) continue
+    ctx.moveTo(left + pose[a * STRIDE] * width, top + pose[a * STRIDE + 1] * height)
+    ctx.lineTo(left + pose[b * STRIDE] * width, top + pose[b * STRIDE + 1] * height)
+  }
+  ctx.stroke()
+}
 
 export class FrameGate {
   private next = -Infinity
