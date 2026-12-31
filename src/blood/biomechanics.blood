@@ -1,0 +1,56 @@
+namespace biomechanics
+
+@export("smooth_pose")
+pub fn smooth_pose(raw: [f32], mut filtered: [f32], mut previous: [f32], mut velocity: [f32], dt: f32) {
+    let derivative_alpha = dt / (dt + 0.15915494f32)
+    for i in 0..raw.len() {
+        let derivative = (raw[i] - previous[i]) / dt
+        velocity[i] = velocity[i] + derivative_alpha * (derivative - velocity[i])
+        let speed = if velocity[i] < 0.0 { -velocity[i] } else { velocity[i] }
+        let cutoff = 1.0f32 + 0.7f32 * speed
+        let alpha = dt / (dt + 0.15915494f32 / cutoff)
+        filtered[i] = filtered[i] + alpha * (raw[i] - filtered[i])
+        previous[i] = raw[i]
+    }
+}
+
+@export("advance_phase")
+pub fn advance_phase(mut state: [f32], value: f32, dt: f32, threshold: f32, valid: i32) -> i32 {
+    if valid == 0 {
+        state[0] = 0.0
+        state[2] = 0.0
+        return 0
+    }
+    state[2] = state[2] + dt
+    if state[0] == 0.0 && value < 125.0 {
+        state[0] = 1.0
+        state[2] = 0.0
+    } else if state[0] == 1.0 && value > threshold && state[2] > 0.18 {
+        state[0] = 2.0
+        state[2] = 0.0
+    } else if state[0] == 2.0 && state[2] > 0.25 {
+        state[0] = 3.0
+        state[2] = 0.0
+    } else if state[0] == 3.0 && state[2] > 0.35 {
+        state[0] = 4.0
+        state[1] = state[1] + 1.0
+        state[2] = 0.0
+        return 1
+    } else if state[0] == 4.0 && state[2] > 0.5 {
+        state[0] = 0.0
+        state[2] = 0.0
+    }
+    0
+}
+
+test "smoothing follows a changing input" {
+    let raw = [1.0f32]
+    let filtered = [0.0f32]
+    let previous = [0.0f32]
+    let velocity = [0.0f32]
+    smooth_pose(raw, mut filtered, mut previous, mut velocity, 0.016)
+    assert filtered[0] > 0.0
+    assert filtered[0] < 1.0
+    assert previous[0] == 1.0
+    assert velocity[0] > 0.0
+}

@@ -1,0 +1,115 @@
+import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { demoPose } from '../src/engine/demo.ts'
+import { advancePhase, smoothPose, solve } from '../src/engine/jsFallback.ts'
+import { PoseTracker } from '../src/engine/poseTracker.ts'
+
+test('Blood smoothing agrees with the JavaScript fallback', async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const e = instance.exports
+  e.__wasm_call_ctors?.()
+  const size = 132
+  const pointers = Array.from({ length: 4 }, () => e.blood_alloc(size * 4, 16))
+  const [input, output, previous, velocity] = pointers.map(ptr => new Float32Array(e.memory.buffer, ptr, size))
+  for (let i = 0; i < size; i++) { input[i] = Math.sin(i); output[i] = Math.cos(i) }
+  const expected = new Float32Array(output)
+  const expectedPrevious = new Float32Array(size), expectedVelocity = new Float32Array(size)
+  for (let frame = 0; frame < 10; frame++) {
+    for (let i = 0; i < size; i++) input[i] = Math.sin(i + frame / 3)
+    const dt = frame % 2 ? 1 / 30 : 1 / 60
+    smoothPose(input, expected, expectedPrevious, expectedVelocity, dt)
+    e.smooth_pose(pointers[0], size, pointers[1], size, pointers[2], size, pointers[3], size, dt)
+    for (let i = 0; i < size; i++) {
+      assert.ok(Math.abs(output[i] - expected[i]) < 0.00001)
+      assert.ok(Math.abs(velocity[i] - expectedVelocity[i]) < 0.00001)
+      assert.equal(previous[i], expectedPrevious[i])
+    }
+  }
+})
+
+for (const mode of ['shot', 'squat']) {
+  test(`synthetic ${mode} motion produces complete reps`, () => {
+    const raw = new Float32Array(132), filtered = new Float32Array(132)
+    const state = new Float32Array(3), previous = new Float32Array(132), velocity = new Float32Array(132)
+    for (let time = 0; time < 10000; time += 16) {
+      demoPose(time, mode, raw)
+      if (time === 0) { filtered.set(raw); previous.set(raw) }
+      smoothPose(raw, filtered, previous, velocity, .016)
+      const m = solve(filtered, mode, 48)
+      const value = mode === 'shot' ? m.elbow : m.knee
+      advancePhase(state, value ?? 0, .016, mode === 'shot' ? 145 : 155, value !== null && m.score !== null)
+    }
+    assert.ok(state[1] >= 2, `only ${state[1]} reps`)
+  })
+}
+
+test('one-euro smoothing adapts to faster motion', () => {
+  const slow = new Float32Array([0]), fast = new Float32Array([0])
+  smoothPose(new Float32Array([.1]), slow, new Float32Array([0]), new Float32Array([0]), 1 / 60)
+  smoothPose(new Float32Array([1]), fast, new Float32Array([0]), new Float32Array([0]), 1 / 60)
+  assert.ok(fast[0] > slow[0] * 10)
+  assert.ok(fast[0] < 1)
+})
+
+test('upper-body tracking supports shot scoring without visible legs', () => {
+  const raw = new Float32Array(132), filtered = new Float32Array(132)
+  demoPose(500, 'shot', raw)
+  const landmarks = Array.from({ length: 33 }, (_, i) => ({
+    x: raw[i * 4], y: raw[i * 4 + 1], z: raw[i * 4 + 2],
+    visibility: [11, 12, 13, 14, 15, 16].includes(i) ? 1 : 0,
+  }))
+  const tracker = new PoseTracker()
+  tracker.update(landmarks, raw, filtered, 1000)
+  const shot = solve(filtered, 'shot', 48, 1, tracker.observed)
+  assert.notEqual(shot.score, null)
+  assert.notEqual(shot.elbow, null)
+  assert.equal(shot.knee, null)
+  assert.equal(solve(filtered, 'squat', 48, 1, tracker.observed).score, null)
+  assert.equal(raw[14 * 4 + 3], 1)
+  assert.equal(raw[28 * 4 + 3], 0)
+})
+
+test('briefly holds only previously seen joints and never scores stale joints', () => {
+  const tracker = new PoseTracker(), raw = new Float32Array(132), filtered = new Float32Array(132)
+  const landmarks = Array.from({ length: 33 }, () => ({ x: .5, y: .5, z: 0, visibility: 1 }))
+  tracker.update(landmarks, raw, filtered, 1000)
+  tracker.update(undefined, raw, filtered, 1100)
+  assert.equal(raw[14 * 4 + 3], 1)
+  assert.equal(solve(filtered, 'shot', 48, 1, tracker.observed).score, null)
+  tracker.update(undefined, raw, filtered, 1301)
+  assert.equal(raw[14 * 4 + 3], 0)
+  landmarks[14].x = .8
+  tracker.update(landmarks, raw, filtered, 1400)
+  assert.ok(Math.abs(filtered[14 * 4] - .8) < .00001)
+  tracker.reset()
+  tracker.update(undefined, raw, filtered, 1450)
+  assert.equal(raw[14 * 4 + 3], 0)
+})
+
+test('cancelling an incomplete rep prevents a false count', () => {
+  const state = new Float32Array(3)
+  advancePhase(state, 90, .016, 145, true)
+  advancePhase(state, 0, .016, 145, false)
+  for (let i = 0; i < 80; i++) advancePhase(state, 160, .016, 145, true)
+  assert.equal(state[1], 0)
+  assert.equal(state[0], 0)
+})
+
+test('Blood phase detection agrees with JavaScript across reps and tracking loss', async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const e = instance.exports
+  e.__wasm_call_ctors?.()
+  const pointer = e.blood_alloc(12, 16)
+  const wasmState = new Float32Array(e.memory.buffer, pointer, 3)
+  const jsState = new Float32Array(3)
+  for (let i = 0; i < 800; i++) {
+    const value = i % 200 < 100 ? 100 : 165
+    const valid = i !== 410
+    const jsResult = advancePhase(jsState, value, .016, 145, valid)
+    const wasmResult = e.advance_phase(pointer, 3, value, .016, 145, valid ? 1 : 0)
+    assert.equal(wasmResult !== 0, jsResult)
+    assert.deepEqual([...wasmState], [...jsState])
+  }
+  assert.ok(jsState[1] > 0)
+})
