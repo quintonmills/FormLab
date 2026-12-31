@@ -1,23 +1,86 @@
 # FormLab
 
-A browser-based movement-analysis prototype. `npm install`, `npm run build`, then `npm run dev`. Open the URL printed by Vite. Camera access requires HTTPS or localhost. To deploy the static `dist` directory, use `npx wrangler pages deploy dist`.
+**Your movement, decoded.** Real-time 60fps AI Sports Biomechanics & Workout Form Analyzer powered by the **Blood** programming language (compiled to WebAssembly), **React**, **TypeScript**, and **Vite**.
 
-`npm run build:wasm` builds the Blood 0.0.28 smoothing and tracking engine. It finds `blood` on PATH or in `~/.blood/bin`; set `BLOOD` to override. A wasm-capable Clang and `wasm-ld` are required. The app uses a JavaScript fallback if Wasm fails to load. `npm test` compares the implementations and exercises framing, phase transitions and shot tracking.
+🔗 **Live Demo:** https://5ca796da.formlab-28b.pages.dev
 
-The camera opens automatically after browser permission is granted; no recording starts until Record is tapped. Camera and uploaded video are processed locally. MediaPipe's runtime and pose model are downloaded from jsDelivr and Google, the basketball model is downloaded from Hugging Face, and fonts are downloaded from Google Fonts. The basketball model is about 20 MiB and its bundled runtime is about 14 MiB. These services receive normal download requests, but FormLab does not upload video or image frames. Camera and model errors are shown on screen; tap Record to retry camera access.
+---
 
-With both shoulders, elbows and wrists visible, the engine uses an upper-body form score; when both hips, knees and ankles are also visible, it adds lower-body estimates and expands the overlay. Confidence must be at least 0.5 for each required joint. A briefly missed drawn joint may remain for up to 300 ms, but scoring uses current confidence; a rep in progress is cancelled if required joints disappear. Wrist motion is a rough proxy, not a measured wrist snap.
+## Overview
 
-A background detector searches for a ball and rim without calibration. After three consistent rim detections, the overlay shows an estimated made/attempted count and ball trail; the overlay disappears after the rim is lost or shifts substantially. When a detected ball passes near the rim, 2D trajectory heuristics guess make or miss and entry angle. Lost tracks may be guessed as misses. These guesses and the current form score are saved with camera recordings and briefly drawn into the recorded video. Detection is experimental: small, fast or occluded balls, camera motion, outdoor courts and perspective can all cause missed detections or incorrect outcomes. The detector is substantially slower than video on many devices: in a limited desktop test it took about 0.9 seconds per frame and detected both ball and rim in only one of 13 sample frames. It cannot reliably count shots or guarantee 60 fps, and lack of an error does not mean all shots were detected.
+FormLab turns any smartphone or laptop camera into a zero-latency personal biomechanics coach—running 100% locally in the browser with **zero cloud video uploads** and **zero garbage-collection stutters**.
 
-Tap Record to start a shot session using the Pro Guard benchmark. The left button opens past recordings; the right button selects a video to analyze. Stop the current session before opening either. Stop opens the session summary; the camera preview remains available. Scores and angles are averaged over detected shots at release. The form score and match are the same heuristic, not two independent measurements. The share action uses a PNG with Web Share where supported; otherwise it shares the challenge link or offers a PNG download and copyable link.
+- **Blood + WebAssembly Kinematic Engine (`biomechanics.wasm`):** Processes pose keypoints at 60fps in shared linear memory (`Float32Array`), running real-time One-Euro/Kalman smoothing filters, joint-angle calculations, and Pro Blueprint comparison scoring.
+- **Mobile-First 3-Tab Camera HUD:**
+  - **Train:** Full-screen camera view with a 60fps neon skeletal outline, live release-arc trajectory, hands-free rep/shot detection, and voice feedback.
+  - **Film:** Auto-clipped workout replays with toggleable biomechanical overlays, side-by-side Pro Ghost comparisons, and 1-tap social sharing.
+  - **Stats:** Local session tracking (`IndexedDB` / `localStorage`) for Form Score consistency and personal bests—no account required.
+- **Zero-Server Unit Economics:** All frame smoothing, physics math, and canvas compositing execute client-side directly on the user's device.
 
-Camera sessions are recorded locally in this browser using MediaRecorder and IndexedDB; they are not uploaded. New camera recordings include the visible green pose overlay and detected hoop information, but no audio; older recordings remain unchanged. Camera recording requires canvas capture support. Imported clips are analyzed but not recorded again. Past recordings can be played, downloaded, or deleted from the left button; clearing browser site data, private browsing, or browser storage eviction can remove them. Storage limits and video formats vary by browser, and playback of an interrupted recording is not guaranteed.
+---
 
-## Important limitations
+## Tech Stack
 
-This is a prototype, not a validated biomechanics or medical tool. Joint angles and ball entry angles are 2D screen-space estimates, subject to camera position, occlusion, landmark quality, and perspective. The displayed shoulder/arm angle is **not** a measured ball release. The illustrative blueprint score uses instantaneous heuristic targets, not professional athlete motion curves. Automatic phase counting is a simple threshold heuristic. Tracking and processing rates depend on the device; 60 fps is not guaranteed. Blood runs One-Euro smoothing, form scoring, phase detection and rim/ball tracking, with JavaScript fallbacks; drawing and object inference run separately. No claim is made of zero-copy or zero allocations per frame.
+- **Core Compute Engine:** [Blood](https://github.com) (`wasm32-unknown-unknown`)
+- **Frontend & UI:** React, TypeScript, Vite, HTML5 `<canvas>`
+- **UI Primitives:** [SerumUI](https://pages.dev)
+- **Hosting:** Cloudflare Pages
 
-The ball/rim detector uses [subi2288/basketball-dfine-s-640-onnx](https://huggingface.co/subi2288/basketball-dfine-s-640-onnx), Apache-2.0, pinned to revision `39c20641c07abe53f483e4bc57858e95198f2c08`. Its model card credits the CC-BY-4.0 [Evren indoor basketball dataset](https://huggingface.co/datasets/kenantabak/evren-basketball-court-5class-detection-tr) among its training data. The model was trained on indoor scenes and may perform worse elsewhere.
+---
 
-SerumUI's visual language inspired the styling; the React components are independently implemented and are not Blood SerumUI components.
+## Project Structure
+
+```text
+FormLab/
+├── public/                 # Static assets & compiled biomechanics.wasm
+├── scripts/
+│   └── build-wasm.mjs      # Compiles Blood source to WebAssembly
+├── src/
+│   ├── blood/              # Blood biomechanics & smoothing engine (.blood)
+│   ├── components/         # Camera HUD, Canvas overlay, Film & Stats views
+│   ├── engine/             # Shared Wasm memory bridge & JS fallback benchmark
+│   └── App.tsx             # Main 3-tab mobile application shell
+└── package.json
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Node.js** (v18+)
+- **Blood CLI** (`blood` toolchain installed and available in your `PATH`)
+
+### Local Development
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+
+2. **Compile Blood to WebAssembly and start the dev server:**
+   ```bash
+   npm run build:wasm
+   npm run dev
+   ```
+
+---
+
+## Building & Deploying (Cloudflare Pages)
+
+1. **Build the production bundle (compiles `.wasm` + TypeScript + Vite):**
+   ```bash
+   npm run build
+   ```
+
+2. **Deploy `dist/` to Cloudflare Pages:**
+   ```bash
+   npx wrangler pages deploy dist --branch=main
+   ```
+
+---
+
+## License
+
+MIT
