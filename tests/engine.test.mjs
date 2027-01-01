@@ -103,6 +103,8 @@ test('Blood bridge reuses all views and rebinds them on memory growth', async ()
   const state = new Float32Array(3), pose = new Float32Array(99), posePrevious = new Float32Array(99)
   const form = new Float32Array(8), rim = new Float32Array(7), candidate = new Float32Array([.5, .4, .1, .03, .9])
   const ballState = new Float32Array(6), ball = new Float32Array([.5, .3, .9]), activity = new Float32Array(21)
+  const drill = new Float32Array(14)
+  engine.drill.start(drill, 2)
   const OriginalFloat32Array = globalThis.Float32Array
   let allocations = 0
   globalThis.Float32Array = new Proxy(OriginalFloat32Array, {
@@ -119,25 +121,51 @@ test('Blood bridge reuses all views and rebinds them on memory growth', async ()
       engine.context.trackRim(rim, candidate, .1)
       engine.context.trackBall(ballState, rim, ball, .1)
       engine.context.trackActivity(activity, pose, ball, false, .1, 1)
+      engine.drill.step(drill, .1, 0, 0, false, 1)
     }
     step(); step()
     assert.equal(allocations, 0)
     exports.memory.grow(1)
     step()
-    assert.equal(allocations, 13)
+    assert.equal(allocations, 14)
     assert.equal(state[0], 1)
     assert.equal(rim[0], 1)
     assert.ok(Math.abs(rim[3] - candidate[0]) < .00001)
     step()
-    assert.equal(allocations, 13)
+    assert.equal(allocations, 14)
     growDuringSmooth = true
     step()
-    assert.equal(allocations, 26)
+    assert.equal(allocations, 28)
     step()
-    assert.equal(allocations, 26)
+    assert.equal(allocations, 28)
   } finally {
     globalThis.Float32Array = OriginalFloat32Array
   }
+})
+
+test('Blood drill bridge measures spatial hits, expiration, and a single timed finish', async () => {
+  const { instance } = await WebAssembly.instantiate(await readFile('public/biomechanics.wasm'), {})
+  const { drill } = createBloodEngine(instance.exports)
+  const state = new Float32Array(14)
+  drill.start(state, 2)
+  assert.equal(drill.step(state, .1, .30, .65, true, 2), 0)
+  assert.equal(drill.step(state, .5, .25, .65, false, 1), 0)
+  assert.equal(drill.step(state, .5, .25, .65, true, 1), 1)
+  assert.equal(state[8], 1)
+  assert.equal(state[9], 500)
+  assert.equal(state[4], .75)
+  assert.equal(drill.step(state, 3.5, 0, 0, false, 1), 0)
+  assert.equal(state[10], 0)
+  assert.equal(state[4], .25)
+  state[12] = .1
+  assert.equal(drill.step(state, 4, .4, .65, true, 1), 1)
+  assert.ok(Math.abs(state[4] - .6) < .00001)
+  assert.equal(drill.step(state, 30, .25, .65, true, 1), 2)
+  assert.equal(state[8], 2)
+  assert.equal(drill.step(state, 31, .25, .65, true, 1), 0)
+  drill.start(state, 1)
+  assert.equal(drill.step(state, 59, .25, .65, true, 1), 0)
+  assert.equal(drill.step(state, 60, .25, .65, true, 1), 2)
 })
 
 test('pose smoothing advances on render frames between vision observations', () => {

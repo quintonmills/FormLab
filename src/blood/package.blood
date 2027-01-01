@@ -1,5 +1,5 @@
 Package {
     name: "biomechanics"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["smooth_pose", "advance_phase", "body_mode", "form_frame", "track_rim", "track_ball", "track_activity"] }
+    ffi: Ffi { symbols: ["smooth_pose", "advance_phase", "body_mode", "form_frame", "track_rim", "track_ball", "track_activity", "drill_start", "drill_step"] }
 }

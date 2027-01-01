@@ -31,3 +31,15 @@ test('invalid saved data and storage failures are reported without overwriting d
   assert.throws(() => saveSession({ id: 'one', date: 1, drillType: 'shooting', made: 1, attempted: 0, dribbles: 0, maxDpm: 0, formScore: null }, memoryStorage()), /invalid/)
   assert.throws(() => saveSession({ id: 'one', date: 1, drillType: 'shooting', made: 0, attempted: 0, dribbles: 0, maxDpm: 0, formScore: null }, { getItem: () => null, setItem: () => { throw new Error('quota exceeded') } }), /quota/)
 })
+
+test('timed workout statistics persist alongside legacy sessions and reject invalid results', () => {
+  const storage = memoryStorage()
+  const entry = {
+    id: 'timed', date: 3, drillType: 'dribble', made: 0, attempted: 0, dribbles: 10, maxDpm: 120, formScore: null,
+    workout: { mode: 'crossover', completed: true, targets: 4, averageReactionMs: 340, combo: 2, crossovers: 3, slideDistance: 0, hipDrop: null, fastestReleaseMs: null },
+  }
+  saveSession(entry, storage)
+  assert.deepEqual(listSessions(storage), [entry])
+  assert.throws(() => saveSession({ ...entry, workout: { ...entry.workout, averageReactionMs: -1 } }, storage), /invalid/)
+  assert.deepEqual(listSessions(storage), [entry])
+})

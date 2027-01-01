@@ -263,6 +263,92 @@ pub fn track_activity(mut state: [f32], pose: [f32], ball: [f32], hoop: i32, dt:
     event
 }
 
+// Drill state: mode, status, elapsed, duration, target x/y/radius, spawned,
+// hits, total reaction ms, streak, target side, horizontal offset, target y.
+// Status 1 runs, 2 is complete.
+@export("drill_start")
+pub fn drill_start(mut state: [f32], mode: i32) {
+    if state.len() < 14 { return }
+    for i in 0..14 { state[i] = 0.0 }
+    if mode < 1 || mode > 3 { return }
+    state[0] = mode.to_f32(); state[1] = 1.0
+    state[3] = if mode == 1 { 60.0 } else { 30.0 }
+    state[4] = 0.25
+    state[5] = if mode == 3 { 0.80 } else { 0.65 }
+    state[6] = 0.09
+    state[12] = 0.25; state[13] = state[5]
+}
+
+// Coordinates and radius are normalized to image height; x is adjusted by aspect.
+// Only fresh observations should be passed as valid, so held or stale poses do not score.
+@export("drill_step")
+pub fn drill_step(mut state: [f32], elapsed: f32, x: f32, y: f32, valid: i32, aspect: f32) -> i32 {
+    if state.len() < 14 || state[1] != 1.0 || aspect <= 0.0 || elapsed < state[2] { return 0 }
+    state[2] = elapsed
+    if elapsed >= state[3] {
+        state[2] = state[3]; state[1] = 2.0
+        return 2
+    }
+    if state[0] == 1.0 { return 0 }
+    state[4] = if state[11] == 0.0 { 0.5f32 - state[12] } else { 0.5f32 + state[12] }
+    state[5] = state[13]
+    if elapsed - state[7] >= 3.0 {
+        state[10] = 0.0
+        state[11] = 1.0f32 - state[11]
+        state[4] = if state[11] == 0.0 { 0.5f32 - state[12] } else { 0.5f32 + state[12] }
+        state[7] = elapsed
+        return 0
+    }
+    if valid == 0 { return 0 }
+    let dx = (x - state[4]) * aspect
+    let dy = y - state[5]
+    if dx * dx + dy * dy > state[6] * state[6] { return 0 }
+    state[8] = state[8] + 1.0
+    state[9] = state[9] + (elapsed - state[7]) * 1000.0f32
+    state[10] = state[10] + 1.0
+    state[11] = 1.0f32 - state[11]
+    state[4] = if state[11] == 0.0 { 0.5f32 - state[12] } else { 0.5f32 + state[12] }
+    state[7] = elapsed
+    1
+}
+
+test "drill collision alternates targets and measures reaction" {
+    let state = [0.0f32; 14]
+    drill_start(mut state, 2)
+    assert drill_step(mut state, 0.25, 0.4, 0.65, 1, 1.0) == 0
+    assert drill_step(mut state, 0.50, 0.25, 0.65, 0, 1.0) == 0
+    assert drill_step(mut state, 0.50, 0.25, 0.65, 1, 1.0) == 1
+    assert state[8] == 1.0
+    assert state[9] == 500.0
+    assert state[4] == 0.75
+    assert drill_step(mut state, 0.75, 0.25, 0.65, 1, 1.0) == 0
+    assert drill_step(mut state, 1.0, 0.75, 0.65, 1, 1.0) == 1
+    assert state[10] == 2.0
+}
+
+test "timed drills finish once without scoring at the buzzer" {
+    let state = [0.0f32; 14]
+    drill_start(mut state, 3)
+    assert drill_step(mut state, 30.0, 0.25, 0.80, 1, 1.0) == 2
+    assert state[1] == 2.0
+    assert state[8] == 0.0
+    assert drill_step(mut state, 31.0, 0.25, 0.80, 1, 1.0) == 0
+    drill_start(mut state, 1)
+    assert drill_step(mut state, 59.0, 0.25, 0.65, 1, 1.0) == 0
+    assert drill_step(mut state, 60.0, 0.25, 0.65, 1, 1.0) == 2
+}
+
+test "missed targets expire without a fresh observation" {
+    let state = [0.0f32; 14]
+    drill_start(mut state, 2)
+    assert drill_step(mut state, 0.5, 0.25, 0.65, 1, 1.0) == 1
+    assert drill_step(mut state, 3.5, 0.0, 0.0, 0, 1.0) == 0
+    assert state[10] == 0.0
+    assert state[4] == 0.25
+    assert drill_step(mut state, 4.0, 0.25, 0.65, 1, 1.0) == 1
+    assert state[9] == 1000.0
+}
+
 test "smoothing follows a changing input" {
     let raw = [1.0f32]
     let filtered = [0.0f32]

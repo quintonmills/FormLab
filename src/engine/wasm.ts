@@ -12,6 +12,8 @@ type BloodExports = WebAssembly.Exports & {
   track_rim: (state: number, stateLen: number, candidate: number, candidateLen: number, dt: number) => number
   track_ball: (state: number, stateLen: number, rim: number, rimLen: number, ball: number, ballLen: number, dt: number) => number
   track_activity: (state: number, stateLen: number, pose: number, poseLen: number, ball: number, ballLen: number, hoop: number, dt: number, aspect: number) => number
+  drill_start: (state: number, stateLen: number, mode: number) => void
+  drill_step: (state: number, stateLen: number, elapsed: number, x: number, y: number, valid: number, aspect: number) => number
   __wasm_call_ctors?: () => void
 }
 
@@ -32,7 +34,7 @@ export function createBloodEngine(e: BloodExports) {
   e.__wasm_call_ctors?.()
   const pointers = Array.from({ length: 4 }, () => e.blood_alloc(size * 4, 16) >>> 0)
   const statePointer = e.blood_alloc(3 * 4, 16) >>> 0
-  const contextSizes = [99, 99, 8, 7, 5, 6, 3, 21]
+  const contextSizes = [99, 99, 8, 7, 5, 6, 3, 21, 14]
   const contextPointers = contextSizes.map(length => e.blood_alloc(length * 4, 16) >>> 0)
   if (pointers.some(pointer => !pointer) || !statePointer || contextPointers.some(pointer => !pointer)) throw new Error('Blood memory allocation failed')
   const views = pointers.map(pointer => new Float32Array(e.memory.buffer, pointer, size))
@@ -92,7 +94,20 @@ export function createBloodEngine(e: BloodExports) {
       state.set(contextViews[7]); return result
     },
   }
-  return { smooth, advance, context }
+  const drill = {
+    start(state: Float32Array, mode: number) {
+      ensureViews()
+      e.drill_start(contextPointers[8], 14, mode)
+      ensureViews(); state.set(contextViews[8])
+    },
+    step(state: Float32Array, elapsed: number, x: number, y: number, valid: boolean, aspect: number) {
+      ensureViews(); contextViews[8].set(state)
+      const event = e.drill_step(contextPointers[8], 14, elapsed, x, y, valid ? 1 : 0, aspect)
+      ensureViews(); state.set(contextViews[8])
+      return event
+    },
+  }
+  return { smooth, advance, context, drill }
 }
 
 export { smoothPose }

@@ -4,6 +4,7 @@ import { RecordingHistory } from './components/RecordingHistory'
 import { SessionHistory } from './components/SessionHistory'
 import { fallbackContext } from './engine/context'
 import type { BodyMode, ContextEngine } from './engine/context'
+import { DrillCues } from './engine/cues'
 import { BasketballDetector } from './engine/detector'
 import type { DetectionFrame } from './engine/detector'
 import { JOINTS, STRIDE } from './engine/jsFallback'
@@ -11,8 +12,8 @@ import type { Smoother } from './engine/jsFallback'
 import { PoseTracker } from './engine/poseTracker'
 import { PoseDetector } from './engine/poseDetector'
 import { BallTrail, drawSkeleton, FrameGate, VisualBall } from './engine/rendering'
-import { saveSession } from './engine/sessions'
-import type { SessionEntry } from './engine/sessions'
+import { listSessions, saveSession, workoutLabels } from './engine/sessions'
+import type { SessionEntry, WorkoutMode } from './engine/sessions'
 import { createSmoother, smoothPose } from './engine/wasm'
 import './App.css'
 
@@ -25,7 +26,7 @@ function poseX(pose: Float32Array, i: number, left: number, width: number) { ret
 function poseY(pose: Float32Array, i: number, top: number, height: number) { return top + pose[i * STRIDE + 1] * height }
 function seen(pose: Float32Array, i: number) { return pose[i * STRIDE + 3] >= .35 }
 
-function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: BallTrail, ball: { x: number; y: number } | null, pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number) {
+function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, height: number, aspect: number, bodyMode: BodyMode, rim: Float32Array, activity: Float32Array, trail: BallTrail, ball: { x: number; y: number } | null, pulse: Pulse | null, crossoverAt: number, shot: ShotToast | null, session: SessionEntry | null, now: number, drill: Float32Array) {
   ctx.clearRect(0, 0, width, height)
   const imageWidth = Math.max(width, height * aspect), imageHeight = imageWidth / aspect
   const left = (width - imageWidth) / 2, top = (height - imageHeight) / 2
@@ -34,6 +35,14 @@ function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, 
   ctx.strokeStyle = '#a8ff76'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 12
   drawSkeleton(ctx, pose, bodyMode, left, top, imageWidth, imageHeight)
   ctx.shadowBlur = 0
+  if (drill[1] === 1 && drill[0] !== 1) {
+    const x = left + drill[4] * imageWidth, y = top + drill[5] * imageHeight, radius = drill[6] * imageHeight
+    const remaining = Math.max(0, 1 - (drill[2] - drill[7]) / 3)
+    ctx.lineWidth = line * 2; ctx.strokeStyle = '#b7ff83'; ctx.shadowColor = '#8aff5b'; ctx.shadowBlur = 20
+    ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.stroke()
+    ctx.shadowBlur = 0; ctx.strokeStyle = '#fff'; ctx.lineWidth = line
+    ctx.beginPath(); ctx.arc(x, y, radius + line * 3, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remaining); ctx.stroke()
+  }
   for (let j = 0; j < DRAW_JOINTS.length; j++) {
     const i = DRAW_JOINTS[j]
     if ((bodyMode !== 2 && i > 16) || !seen(pose, i)) continue
@@ -84,7 +93,7 @@ function draw(ctx: CanvasRenderingContext2D, pose: Float32Array, width: number, 
   } else if (activity[0] === 2) {
     text = `${session?.dribbles ?? 0} Dribbles · ${Math.round(activity[6])} DPM · EST.`
   }
-  if (text) {
+  if (text && !session?.workout) {
     ctx.font = `bold ${Math.max(14, width * .035)}px sans-serif`
     const boxWidth = ctx.measureText(text).width + 24, boxHeight = Math.max(35, width * .09)
     const by = Math.max(38, height * .06)
@@ -116,6 +125,18 @@ async function createCard(session: SessionEntry): Promise<File> {
   ctx.fillText(`Shots  ${session.made} / ${session.attempted}`, 80, 1060)
   ctx.fillText(`Dribbles  ${session.dribbles}`, 80, 1160)
   ctx.fillText(`Max DPM  ${session.maxDpm}`, 80, 1260)
+  if (session.workout) {
+    const workout = session.workout
+    ctx.font = 'bold 42px sans-serif'; ctx.fillStyle = '#c9ff8d'
+    ctx.fillText(`${workoutLabels[workout.mode]}${workout.completed ? '' : ' (stopped early)'}`, 80, 1400)
+    ctx.font = '34px sans-serif'; ctx.fillStyle = '#f2f7ef'
+    if (workout.mode === 'spot-up') {
+      ctx.fillText(`FG ${session.attempted ? Math.round(session.made / session.attempted * 100) : 0}%  ·  Fastest release ${workout.fastestReleaseMs === null ? '—' : `${workout.fastestReleaseMs}ms`}`, 80, 1480)
+    } else {
+      ctx.fillText(`Targets ${workout.targets}  ·  Avg reaction ${workout.averageReactionMs === null ? '—' : `${workout.averageReactionMs}ms`}`, 80, 1480)
+      ctx.fillText(workout.mode === 'crossover' ? `Crossovers ${workout.crossovers}  ·  Combo ${workout.combo}` : `Slide ${workout.slideDistance.toFixed(2)} screen heights  ·  Hip drop ${workout.hipDrop === null ? '—' : `${Math.round(workout.hipDrop * 100)}%`}`, 80, 1550)
+    }
+  }
   ctx.fillStyle = '#a6b8a6'; ctx.font = '25px sans-serif'
   ctx.fillText('Estimates only. Not professional or medical advice.', 80, 1820)
   const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
@@ -136,6 +157,8 @@ function App() {
   const [saveMessage, setSaveMessage] = useState('')
   const [shareMessage, setShareMessage] = useState('')
   const [voiceEnabled, setVoiceEnabled] = useState(true)
+  const [workoutMode, setWorkoutMode] = useState<WorkoutMode>('free')
+  const [drillHud, setDrillHud] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const sheetRef = useRef<HTMLElement>(null)
@@ -175,6 +198,13 @@ function App() {
   const startedRef = useRef(0)
   const lastVoiceRef = useRef(0)
   const voiceRef = useRef(true)
+  const bloodDrillRef = useRef<Awaited<ReturnType<typeof createSmoother>>['drill'] | null>(null)
+  const drillRef = useRef(new Float32Array(14))
+  const cuesRef = useRef(new DrillCues())
+  const lastTickRef = useRef(0)
+  const hudUpdateRef = useRef(0)
+  const slideRef = useRef({ x: 0, timestamp: 0 })
+  const releaseRef = useRef(0)
 
   const finishSession = useCallback((showSummary: boolean) => {
     const entry = sessionRef.current
@@ -182,11 +212,20 @@ function App() {
     sessionRef.current = null
     setSessionActive(false)
     let message = 'Session statistics saved on this device.'
-    try { saveSession(entry) }
+    try {
+      const previous = listSessions()
+      saveSession(entry)
+      if (entry.workout?.completed && entry.workout.mode !== 'spot-up' && entry.workout.targets > 0 &&
+        previous.filter(item => item.workout?.completed && item.workout.mode === entry.workout?.mode).every(item => (item.workout?.targets ?? 0) < entry.workout!.targets) &&
+        voiceRef.current && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') {
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(`New record — ${entry.workout.targets} targets`))
+      }
+    }
     catch (error) {
       console.error('Could not save session statistics:', error)
       message = `Could not save session: ${error instanceof Error ? error.message : 'unknown error'}`
     }
+    drillRef.current[1] = 0; setDrillHud('')
     setLatest({ ...entry }); setSaveMessage(message)
     if (showSummary) { setCard(null); setSummary({ ...entry }); setShareMessage('') }
     else if (message.startsWith('Could not')) setStatus(message)
@@ -195,8 +234,18 @@ function App() {
 
   useEffect(() => {
     let active = true
-    createSmoother().then(engine => { if (active) { smootherRef.current = engine.smooth; contextRef.current = engine.context } })
+    createSmoother().then(engine => { if (active) { smootherRef.current = engine.smooth; contextRef.current = engine.context; bloodDrillRef.current = engine.drill } })
       .catch(error => console.error('Blood Wasm unavailable; using JavaScript:', error))
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      try { setLatest(listSessions()[0] ?? null) }
+      catch (error) { setStatus(`Could not load saved sessions: ${error instanceof Error ? error.message : 'unknown error'}`) }
+    })
     return () => { active = false }
   }, [])
 
@@ -224,7 +273,7 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const request = requestRef, detectorSlot = detectorRef, pendingSlot = detectorPromiseRef
+    const request = requestRef, detectorSlot = detectorRef, pendingSlot = detectorPromiseRef, cues = cuesRef.current
     const pageHide = () => finishSession(false)
     window.addEventListener('pagehide', pageHide)
     return () => {
@@ -235,6 +284,7 @@ function App() {
       if (detector) detector.close()
       else if (pending) void pending.then(result => result.close(), error => console.error('Pose tracking initialization failed:', error))
       if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+      cues.close()
     }
   }, [finishSession, stopMedia])
 
@@ -300,20 +350,31 @@ function App() {
 
   const startSession = useCallback(async () => {
     if (sessionRef.current) return
+    setStatus('')
+    if (workoutMode !== 'free') {
+      if (!bloodDrillRef.current) { setStatus('Timed drills require the Blood engine. Reload and try again.'); return }
+      try { await cuesRef.current.unlock() }
+      catch (error) { console.error('Audio cues unavailable:', error); setStatus('Audio cues unavailable; the drill will continue silently.') }
+    }
     if (!streamRef.current && !await openCamera()) return
     if (sessionRef.current) return
     try {
       const entry: SessionEntry = { id: crypto.randomUUID(), date: Date.now(), drillType: 'unknown', made: 0, attempted: 0, dribbles: 0, maxDpm: 0, formScore: null }
+      if (workoutMode !== 'free') {
+        entry.workout = { mode: workoutMode, completed: false, targets: 0, averageReactionMs: null, combo: 0, crossovers: 0, slideDistance: 0, hipDrop: null, fastestReleaseMs: null }
+        bloodDrillRef.current!.start(drillRef.current, workoutMode === 'spot-up' ? 1 : workoutMode === 'crossover' ? 2 : 3)
+      } else drillRef.current.fill(0)
       activityRef.current.fill(0); ballRef.current.fill(0); trailRef.current.clear(); visualBallRef.current.reset(); pulseRef.current = null; shotToastRef.current = null
       workingRef.current = { shooting: false, dribble: false, scoreSum: 0, scoreCount: 0 }
       startedRef.current = performance.now(); lastVoiceRef.current = -5000
-      sessionRef.current = entry; setSessionActive(true); setStatus(''); setSaveMessage('')
+      lastTickRef.current = 0; hudUpdateRef.current = 0; slideRef.current.timestamp = 0; releaseRef.current = 0
+      sessionRef.current = entry; setSessionActive(true); setSaveMessage('')
       if (voiceRef.current && (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined')) setStatus('Voice feedback is not available in this browser.')
     } catch (error) {
       console.error('Could not start session:', error)
       setStatus(`Could not start session: ${error instanceof Error ? error.message : 'unknown error'}`)
     }
-  }, [openCamera])
+  }, [openCamera, workoutMode])
 
   useEffect(() => {
     if (!running) return
@@ -346,11 +407,12 @@ function App() {
         const engine = contextRef.current, locked = engine.trackRim(rim, candidate, dt)
         const entry = sessionRef.current
         if (entry && frame.timestamp < startedRef.current) return
+        if (entry?.workout && frame.timestamp >= startedRef.current + drillRef.current[3] * 1000) return
         visualBall.observe(frame.ball, frame.timestamp)
         const pose = performance.now() - poseTimeRef.current < 500 ? poseRef.current : emptyPoseRef.current
         const video = videoRef.current
         const aspect = video?.videoHeight ? video.videoWidth / video.videoHeight : 1
-        const event = engine.trackActivity(activity, pose, ball, locked, dt, aspect)
+        const event = engine.trackActivity(activity, pose, ball, locked && entry?.workout?.mode !== 'crossover', dt, aspect)
         if (event % 2 === 1) {
           pulseRef.current = { x: activity[17], y: activity[18], time: performance.now() }
           if (entry) {
@@ -358,7 +420,11 @@ function App() {
             if (entry.dribbles % 10 === 0) say(`${entry.dribbles} estimated dribbles`)
           }
         }
-        if (event >= 2) { crossoverAtRef.current = performance.now(); if (entry) say('Crossover') }
+        if (event >= 2) {
+          crossoverAtRef.current = performance.now()
+          if (entry?.workout) entry.workout.crossovers++
+          if (entry && !entry.workout) say('Crossover')
+        }
         if (entry) {
           const working = workingRef.current
           if (activity[0] === 1) working.shooting = true
@@ -448,6 +514,30 @@ function App() {
       }
       if (!active) return
       if (renderGate.ready(now) && video && video.readyState >= 2) {
+        const timedEntry = sessionRef.current
+        const drillEngine = bloodDrillRef.current, drill = drillRef.current
+        if (timedEntry?.workout && drillEngine && drill[1] === 1) {
+          if (canvasWidth > 0 && canvasHeight > 0 && video.videoHeight) {
+            const aspect = video.videoWidth / video.videoHeight
+            const imageHeight = Math.max(canvasWidth, canvasHeight * aspect) / aspect
+            const top = (canvasHeight - imageHeight) / 2
+            drill[12] = Math.max(.02, Math.min(.25, (canvasWidth / (2 * imageHeight) - .11) / aspect))
+            const minY = (.11 * imageHeight - top) / imageHeight
+            const maxY = (canvasHeight - .11 * imageHeight - top) / imageHeight
+            drill[13] = Math.max(minY, Math.min(maxY, timedEntry.workout.mode === 'agility' ? .8 : .65))
+          }
+          const elapsed = Math.max(0, (now - startedRef.current) / 1000)
+          const event = drillEngine.step(drill, elapsed, 0, 0, false, 1)
+          timedEntry.workout.combo = drill[10]
+          const remaining = Math.ceil(drill[3] - drill[2])
+          if (remaining > 0 && remaining <= 3 && remaining !== lastTickRef.current) {
+            lastTickRef.current = remaining; cuesRef.current.play('tick')
+          }
+          if (event === 2) {
+            timedEntry.workout.completed = true
+            cuesRef.current.play('finish'); finishSession(true)
+          }
+        }
         const dt = lastFrame ? Math.max(1 / 120, Math.min(.1, (now - lastFrame) / 1000)) : 1 / 60
         lastFrame = now
         try {
@@ -486,6 +576,51 @@ function App() {
             }
             previousPose.set(pose)
             formScoreRef.current = formMode ? Math.round(output[0]) : null
+            if (entry?.workout && drillEngine && drill[1] === 1 && lastPose >= startedRef.current) {
+              const workout = entry.workout
+              if (workout.mode === 'spot-up') {
+                if (!formMode) releaseRef.current = 0
+                else if (output[1] < 125 && !releaseRef.current) releaseRef.current = lastPose
+                else if (releaseRef.current && (output[1] > 145 || lastPose - releaseRef.current > 3000)) {
+                  const duration = lastPose - releaseRef.current
+                  if (output[1] > 145 && duration >= 180 && duration <= 3000)
+                    workout.fastestReleaseMs = Math.round(Math.min(workout.fastestReleaseMs ?? duration, duration))
+                  releaseRef.current = 0
+                }
+              } else {
+                let x = 0, y = 0, best = Infinity, valid = false
+                const first = workout.mode === 'agility' ? 27 : 15
+                for (let i = first; i <= first + 1; i++) {
+                  if (pose[i * 3 + 2] < .5) continue
+                  const dx = (pose[i * 3] - drill[4]) * aspect, dy = pose[i * 3 + 1] - drill[5]
+                  const distance = dx * dx + dy * dy
+                  if (distance < best) { best = distance; x = pose[i * 3]; y = pose[i * 3 + 1]; valid = true }
+                }
+                if (workout.mode === 'crossover' && ball && now - detectionTimeRef.current < 500) {
+                  const dx = (ball.x - drill[4]) * aspect, dy = ball.y - drill[5]
+                  if (dx * dx + dy * dy < best) { x = ball.x; y = ball.y; valid = true }
+                }
+                if (drillEngine.step(drill, Math.max(drill[2], (now - startedRef.current) / 1000), x, y, valid, aspect) === 1) cuesRef.current.play('hit')
+                workout.targets = drill[8]; workout.combo = drill[10]
+                workout.averageReactionMs = drill[8] ? Math.round(drill[9] / drill[8]) : null
+                if (workout.mode === 'agility') {
+                  const visible = pose[23 * 3 + 2] >= .5 && pose[24 * 3 + 2] >= .5 && pose[11 * 3 + 2] >= .5 && pose[12 * 3 + 2] >= .5 && pose[27 * 3 + 2] >= .5 && pose[28 * 3 + 2] >= .5
+                  if (visible) {
+                    const hipX = (pose[23 * 3] + pose[24 * 3]) / 2
+                    if (slideRef.current.timestamp && lastPose - slideRef.current.timestamp <= 500)
+                      workout.slideDistance += Math.abs(hipX - slideRef.current.x) * aspect
+                    slideRef.current.x = hipX; slideRef.current.timestamp = lastPose
+                    const hipY = (pose[23 * 3 + 1] + pose[24 * 3 + 1]) / 2
+                    const shoulderY = (pose[11 * 3 + 1] + pose[12 * 3 + 1]) / 2
+                    const ankleY = (pose[27 * 3 + 1] + pose[28 * 3 + 1]) / 2
+                    if (ankleY - shoulderY > .05) {
+                      const drop = Math.max(0, Math.min(1, (hipY - shoulderY) / (ankleY - shoulderY)))
+                      workout.hipDrop = Math.max(workout.hipDrop ?? 0, drop)
+                    }
+                  } else slideRef.current.timestamp = 0
+                }
+              }
+            }
             const score = activity[0] === 2 ? activity[15] >= 0 ? activity[15] : null : formScoreRef.current
             if (entry && lastPose >= startedRef.current && score !== null) {
               const working = workingRef.current
@@ -494,6 +629,14 @@ function App() {
             }
           }
           if (now - poseTimeRef.current >= 500) bodyModeRef.current = 0
+          if (entry?.workout && drill[1] === 1 && now - hudUpdateRef.current >= 200) {
+            hudUpdateRef.current = now
+            const workout = entry.workout, remaining = Math.ceil(drill[3] - drill[2])
+            const metric = workout.mode === 'spot-up' ? `${entry.made}/${entry.attempted} · ${entry.attempted ? Math.round(entry.made / entry.attempted * 100) : 0}% · release ${workout.fastestReleaseMs ?? '—'}ms`
+              : workout.mode === 'crossover' ? `${workout.targets} targets · ${workout.crossovers} crossovers · ${Math.round(activity[6])} DPM · ${workout.combo} combo · ${workout.averageReactionMs ?? '—'}ms avg`
+              : `${workout.targets} touches · ${workout.slideDistance.toFixed(2)} screen heights · hip drop ${workout.hipDrop === null ? '—' : `${Math.round(workout.hipDrop * 100)}%`} · ${workout.averageReactionMs ?? '—'}ms avg · ${workout.combo} combo`
+            setDrillHud(`${remaining}s · ${metric}`)
+          }
           const trail = trailRef.current
           trail.expire(now)
           if (ball) trail.add(ball.x, ball.y, now)
@@ -501,7 +644,7 @@ function App() {
             const dpr = window.devicePixelRatio || 1
             const width = Math.round(canvasWidth * dpr), height = Math.round(canvasHeight * dpr)
             if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
-            draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trail, ball, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now)
+            draw(ctx, filtered, width, height, aspect, bodyModeRef.current, rimRef.current, activity, trail, ball, pulseRef.current, crossoverAtRef.current, shotToastRef.current, entry, now, drill)
           }
         } catch (error) {
           fail(error instanceof Error ? error : new Error('Rendering failed.')); return
@@ -547,6 +690,14 @@ function App() {
     <video ref={videoRef} className="camera-feed" muted playsInline />
     <canvas ref={canvasRef} className="pose-canvas" aria-label="Pose tracking overlay" />
     <div className="vignette" aria-hidden="true"/>
+    <div className="drill-controls">
+      <label className="drill-picker">Workout
+        <select aria-label="Workout mode" value={workoutMode} disabled={sessionActive} onChange={event => setWorkoutMode(event.target.value as WorkoutMode)}>
+          {Object.entries(workoutLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </label>
+      {sessionActive && drillHud && <div className="drill-hud" role="timer">{drillHud}</div>}
+    </div>
     <div className="bottom-zone">
       {(status || detectorStatus) && <div className="status-message" role="status">{status || detectorStatus}</div>}
       <div className="session-controls">
@@ -575,6 +726,11 @@ function App() {
         {saveMessage.startsWith('Could not') && !sessionActive && <button className="copy-button" onClick={retrySave}>Retry saving statistics</button>}
         <div className="summary-score"><div><span>FORM / AGILITY SCORE</span><strong>{summary.formScore === null ? '—' : <>{summary.formScore}<small>%</small></>}</strong></div><div className="score-orbit"><Activity size={29}/></div></div>
         <div className="summary-grid"><div><span>SHOTS MADE / ATTEMPTED</span><strong>{summary.made}/{summary.attempted}</strong><small>Estimated outcomes</small></div><div><span>DRIBBLES</span><strong>{summary.dribbles}</strong><small>Max {summary.maxDpm} DPM</small></div></div>
+        {summary.workout && <p className="summary-note">{workoutLabels[summary.workout.mode]}{summary.workout.completed ? '' : ' · stopped early'} · Targets {summary.workout.targets} · Avg Reaction {summary.workout.averageReactionMs === null ? '—' : `${summary.workout.averageReactionMs}ms`} · Combo {summary.workout.combo}
+          {summary.workout.mode === 'spot-up' && ` · FG ${summary.attempted ? Math.round(summary.made / summary.attempted * 100) : 0}% · Fastest estimated release ${summary.workout.fastestReleaseMs === null ? '—' : `${summary.workout.fastestReleaseMs}ms`}`}
+          {summary.workout.mode === 'crossover' && ` · ${summary.workout.crossovers} crossovers`}
+          {summary.workout.mode === 'agility' && ` · Slide ${summary.workout.slideDistance.toFixed(2)} screen heights · Hip drop ${summary.workout.hipDrop === null ? '—' : `${Math.round(summary.workout.hipDrop * 100)}%`}`}
+        </p>}
         <p className="summary-note">Tracking is experimental. Missed detections and incorrect counts are possible. No new video is saved.</p>
         <button className="share-primary" disabled={!card} onClick={() => void share()}><Share2 size={18}/> Share score card <span>↗</span></button>
         <button className="copy-button" disabled={!card} onClick={downloadCard}>Save score card as PNG</button>

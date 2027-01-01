@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Clapperboard, Trash2, X } from 'lucide-react'
-import { deleteSession, listSessions } from '../engine/sessions'
+import { deleteSession, listSessions, workoutLabels } from '../engine/sessions'
 import type { SessionEntry } from '../engine/sessions'
 
 export function SessionHistory({ onClose, onVideos }: { onClose: () => void; onVideos: () => void }) {
@@ -44,9 +44,12 @@ export function SessionHistory({ onClose, onVideos }: { onClose: () => void; onV
       <div className="recording-list">
         {sessions.map(session => <div key={session.id} className="recording-row">
           <span className="recording-copy">
-            <strong>{session.drillType === 'unknown' ? 'Unclassified' : session.drillType} session</strong>
+            <strong>{session.workout ? `${workoutLabels[session.workout.mode]}${session.workout.completed ? '' : ' (stopped early)'}` : `${session.drillType === 'unknown' ? 'Unclassified' : session.drillType} session`}</strong>
             <small>{new Date(session.date).toLocaleString()} · Form {session.formScore === null ? '—' : `${session.formScore}%`}</small>
             <small>Shots {session.made}/{session.attempted} · Dribbles {session.dribbles} · Max {session.maxDpm} DPM</small>
+            {session.workout && <small>Targets {session.workout.targets} · Avg Reaction {session.workout.averageReactionMs === null ? '—' : `${session.workout.averageReactionMs}ms`} · Crossovers {session.workout.crossovers}</small>}
+            {session.workout?.mode === 'agility' && <small>Slide {session.workout.slideDistance.toFixed(2)} screen heights · Hip drop {session.workout.hipDrop === null ? '—' : `${Math.round(session.workout.hipDrop * 100)}%`}</small>}
+            {session.workout?.mode === 'spot-up' && <small>FG {session.attempted ? Math.round(session.made / session.attempted * 100) : 0}% · Fastest estimated release {session.workout.fastestReleaseMs === null ? '—' : `${session.workout.fastestReleaseMs}ms`}</small>}
           </span>
           {confirmId === session.id ? <div className="session-confirm"><span>Delete?</span><button onClick={() => setConfirmId(null)}>Cancel</button><button onClick={() => remove(session.id)}>Delete</button></div>
             : <button className="session-delete" aria-label={`Delete session from ${new Date(session.date).toLocaleString()}`} onClick={() => setConfirmId(session.id)}><Trash2 size={17}/></button>}
